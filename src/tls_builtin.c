@@ -1896,6 +1896,13 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
       }
 
       if (mg_tls_parse_cert_der(cert, certsz, ci) < 0) {
+        // Servers may append certificates that are not part of the path, and
+        // use algorithms we lack (RFC-8446 4.4.2). End the chain here: the
+        // last good certificate must still verify against a trusted CA below
+        if (certnum > 1) {
+          certnum--;
+          break;
+        }
         mg_error(c, "failed to parse certificate");
         return -1;
       }
