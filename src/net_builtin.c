@@ -1830,16 +1830,18 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
           backlog_remove(c, (uint16_t) key);  // safety net for lousy networks
       }  // what should we do when port=0 ? Linux takes port 0 as any other
          // port
-    } else if (pkt->tcp->flags == TH_ACK) {
-      // listener receives an ACK
+    } else if ((pkt->tcp->flags & ~TH_PUSH) == TH_ACK) {
+      // listener receives an ACK. If the plain ACK that ends the handshake was
+      // lost or overtaken, the first data segment acknowledges our SYN+ACK too
       struct mg_backlog *b = NULL;
       if ((uint16_t) (mg_htonl(pkt->tcp->ack) - 1) ==
           mg_htons(pkt->tcp->sport)) {
         uint16_t key = (uint16_t) ((mg_htonl(pkt->tcp->ack) - 1) >> 16);
         b = backlog_retrieve(c, key, pkt->tcp->sport);
         if (b != NULL) {                // ACK is a response to a SYN+ACK
-          accept_conn(c, pkt, b->mss);  // pass options
+          struct mg_connection *nc = accept_conn(c, pkt, b->mss);  // pass opts
           backlog_remove(c, key);
+          if (nc != NULL && pkt->pay.len > 0) rx_tcp(ifp, pkt);  // data for nc
         }  // else not an actual match, reset
       }
       if (b == NULL) tx_tcp_rst(ifp, pkt, true);
