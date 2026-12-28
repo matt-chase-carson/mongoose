@@ -46,6 +46,7 @@ struct connstate {
   uint32_t maxseq;     // Max send seq (ack + window)
   uint32_t txq_seq;    // Sequence of first txq record (RFC-9293, 3.8)
   uint32_t txq_una;    // Oldest unacknowledged sequence (RFC-9293, 3.4)
+  uint32_t txq_recover;  // End of the data to resend after a timeout
   uint16_t win;        // destination current window size
   uint16_t dmss;       // destination MSS (from TCP opts)
   uint8_t mac[sizeof(struct mg_l2addr)];  // Peer hw address
@@ -60,6 +61,8 @@ struct connstate {
   bool fin_rcvd;         // We have received FIN from the peer
   bool twclosure;        // 3-way closure done
   bool retransmit;       // Retain sent data until acknowledged
+  bool recovering;       // Resending up to txq_recover, no new data until then
+  bool resend;           // Recovering, resend the next segment without a timeout
   bool is_full;          // Advertise a zero receive window
   bool is_closing;       // Finished, remove connection (TCP after FIN)
   bool send_rst;         // Send RST before removing a TCP connection
@@ -1489,7 +1492,7 @@ long mg_io_send(struct mg_connection *c, const void *buf, size_t len) {
       room = s->win > in_flight ? s->win - in_flight : 0;
       if (room > qroom) room = qroom;
     }
-    if (room == 0) return MG_IO_WAIT;
+    if (room == 0 || s->recovering) return MG_IO_WAIT;
     if (len > s->dmss) len = s->dmss;  // RFC-6691, reduce if sending opts
     if (len > room) len = room;
     if (s->retransmit) {
@@ -1554,6 +1557,10 @@ static void handle_ack(struct connstate *s, uint32_t ackno, uint16_t win,
       s->txq_retries = 0;
       // Restart RTO when an ACK acknowledges new data (RFC-6298, 5.3)
       s->txq_timer = now + MG_TCPIP_RTX_MS;
+      // Receivers like this one drop everything that follows a gap. So after a
+      // timeout, resend the rest at the pace of ACKs, not one per timeout
+      if ((int32_t) (s->txq_recover - ackno) <= 0) s->recovering = false;
+      s->resend = s->recovering;
     }  // else: dup ack, ignore it but handle its window upddate
   } else if (ackno < (s->seq - s->win)) {
     return;
@@ -1576,6 +1583,8 @@ static void retransmit(struct mg_connection *c) {
     proto_error(c, false, "retransmit"); // should RST, but sending just failed
     return;
   }
+  if (!s->recovering) s->recovering = true, s->txq_recover = s->seq;
+  s->resend = false;
   // Back off RTO after every timeout (RFC-6298, 5.5)
   for (i = 0, rto = MG_TCPIP_RTX_MS;
        i < s->txq_retries && rto < MG_TCPIP_RTX_MAX_MS; i++) {
@@ -2223,8 +2232,9 @@ static void mg_tcpip_poll(struct mg_tcpip_if *ifp, uint64_t now) {
       tx_tcp(ifp, s->mac, &c->loc, &c->rem, c->dscp, TH_ACK, mg_htonl(s->seq),
              mg_htonl(s->ack), MG_TCPIP_WIN, NULL, 0);
     }
-    if (s->retransmit && s->txq.len > 0 && ifp->now > s->txq_timer) {
-      if (s->txq_retries < 255) s->txq_retries++;
+    if (s->retransmit && s->txq.len > 0 &&
+        (s->resend || ifp->now > s->txq_timer)) {
+      if (!s->resend && s->txq_retries < 255) s->txq_retries++;
       // R1 reports a delivery problem; it does not close (RFC-9293, 3.8.3).
       if (s->txq_retries == MG_TCPIP_RTX_R1)
         MG_ERROR(("%lu retransmit", c->id));

@@ -1041,6 +1041,7 @@ static void test_tcp_retransmit_queue(void) {
 
   // A piggybacked partial ACK advances SND.UNA but retains the segment
   retired = first / 2;
+  s_driver_data.tx_count = 0;
   create_tcp_simpleseg(&e, &ipp, 1001, 2 + (uint32_t) retired,
                        TH_PUSH | TH_ACK, 2);
   mg_mgr_poll(&mgr, 0);
@@ -1051,6 +1052,13 @@ static void test_tcp_retransmit_queue(void) {
   ASSERT(txq_next(s, &data) == first);
   ASSERT(memcmp(data, s_rtx_data, first) == 0);
   ASSERT(mgr.conns->recv.len == 2);
+
+  // After a timeout, an ACK that makes progress triggers the next resend
+  ASSERT(s_driver_data.tx_count == 1);
+  ASSERT(t->seq == mg_htonl(2));
+  ASSERT(s->txq_retries == 0);  // not a timeout
+  s_driver_data.len = 0;
+  s_driver_data.tx_ready = false;
 
   // Timeout after partial ACK retains the segment's original SEQ and data
   s_driver_data.tx_count = 0;
@@ -1063,6 +1071,7 @@ static void test_tcp_retransmit_queue(void) {
   ASSERT(memcmp(data, s_rtx_data, first) == 0);
 
   // ACKing record one and part of two retires only record one
+  s_driver_data.tx_count = 0;
   create_tcp_simpleseg(&e, &ipp, 1003, 2 + (uint32_t) (first + retired),
                        TH_ACK, 0);
   mg_mgr_poll(&mgr, 0);
@@ -1071,6 +1080,13 @@ static void test_tcp_retransmit_queue(void) {
   ASSERT(s->txq_retries == 0);
   ASSERT(txq_next(s, &data) == first);
   ASSERT(memcmp(data, s_rtx_data + first, first) == 0);
+
+  // That ACK triggers the resend of record two
+  ASSERT(s_driver_data.tx_count == 1);
+  ASSERT(t->seq == mg_htonl(2 + (uint32_t) first));
+  ASSERT(s->txq_retries == 0);
+  s_driver_data.len = 0;
+  s_driver_data.tx_ready = false;
 
   // Timeout retransmits record two with its original SEQ and data
   s_driver_data.tx_count = 0;
@@ -1082,14 +1098,32 @@ static void test_tcp_retransmit_queue(void) {
   ASSERT(txq_next(s, &data) == first);
   ASSERT(memcmp(data, s_rtx_data + first, first) == 0);
 
-  // A complete ACK retires record two; appending restores the full flight
+  // A complete ACK retires record two
+  s_driver_data.tx_count = 0;
   create_tcp_simpleseg(&e, &ipp, 1003, 2 + (uint32_t) (2 * first), TH_ACK, 0);
   mg_mgr_poll(&mgr, 0);
   ASSERT(s->txq_seq == 2 + 2 * first);
   ASSERT(s->txq_una == 2 + 2 * first);
   ASSERT(txq_next(s, &data) == first);
   ASSERT(memcmp(data, s_rtx_data + 2 * first, first) == 0);
-  mg_send(mgr.conns, s_rtx_data, 2 * first);
+
+  // New data waits until everything sent before the timeout is acknowledged,
+  // and every ACK triggers exactly one resend, without waiting for a timeout
+  mg_send(mgr.conns, s_rtx_data, s_rtx_len);
+  while (s->txq_una != 2 + s_rtx_len) {
+    size_t len = txq_next(s, NULL);
+    ASSERT(s->recovering && s->seq == 2 + s_rtx_len);
+    ASSERT(s_driver_data.tx_count == 1);
+    ASSERT(t->seq == mg_htonl(s->txq_seq));
+    ASSERT(s->txq_retries == 0);
+    s_driver_data.tx_count = 0;
+    create_tcp_simpleseg(&e, &ipp, 1003, s->txq_seq + (uint32_t) len, TH_ACK,
+                         0);
+    mg_mgr_poll(&mgr, 0);
+  }
+  ASSERT(!s->recovering && !s->resend);
+
+  // Then sending resumes and restores the full flight
   while (s->seq - s->txq_una < s_rtx_len) {
     while (!received_response(&s_driver_data)) mg_mgr_poll(&mgr, 0);
   }
@@ -1097,8 +1131,8 @@ static void test_tcp_retransmit_queue(void) {
     memcpy(&qlen, s->txq.buf + off, sizeof(qlen));
   }
   ASSERT(off == s->txq.len);
-  ASSERT(qlen == first);
-  ASSERT(memcmp(s->txq.buf + off - qlen, s_rtx_data + first, qlen) == 0);
+  ASSERT(memcmp(s->txq.buf + off - qlen, s_rtx_data + s_rtx_len - qlen,
+                qlen) == 0);
 
   // Draining waits for the rebuilt flight to be acknowledged before FIN
   mgr.conns->is_draining = 1;
