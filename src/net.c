@@ -189,6 +189,7 @@ void mg_close_conn(struct mg_connection *c) {
   LIST_DELETE(struct mg_connection, &c->mgr->conns, c);
   if (c == c->mgr->dns4.c) c->mgr->dns4.c = NULL;
   if (c == c->mgr->dns6.c) c->mgr->dns6.c = NULL;
+  if (c == c->mgr->mdns) c->mgr->mdns = NULL;
   // Order of operations is important. `MG_EV_CLOSE` event must be fired
   // before we deallocate received data, see #1331
   mg_call(c, MG_EV_CLOSE, NULL);
@@ -329,7 +330,8 @@ void mg_mgr_init(struct mg_mgr *mgr) {
   { WSADATA data; WSAStartup(MAKEWORD(2, 2), &data); }
   // clang-format on
 #elif MG_ENABLE_FREERTOS_TCP
-  mgr->ss = FreeRTOS_CreateSocketSet();
+  if ((mgr->ss = FreeRTOS_CreateSocketSet()) == NULL)  // MUST SUCCEED
+    MG_ERROR(("FreeRTOS SocketSet OOM"));  // size your FreeRTOS heap as needed
 #elif MG_ARCH == MG_ARCH_UNIX
   // Ignore SIGPIPE signal, so if client cancels the request, it
   // won't kill the whole process.

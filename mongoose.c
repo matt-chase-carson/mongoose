@@ -167,6 +167,7 @@ fail:
 #endif
 
 
+
 #include <stdarg.h>
 
 #if MG_ENABLE_BSD_SOCKETS && MG_ENABLE_FREERTOS
@@ -296,6 +297,46 @@ static struct mg_connection *bsd_new_conn(struct mg_bsd_sock *s) {
     LIST_ADD_HEAD(struct mg_connection, &s_mgr->conns, c);
   }
   return c;
+}
+
+// Mirror net_builtin.c::trim_len() logic
+static bool bsd_udp_too_big(struct mg_connection *c, size_t len) {
+  struct mg_tcpip_if *ifp = c->mgr->ifp;
+  size_t hlen = c->rem.is_ip6 ? 48 : 32;  // IP plus UDP headers
+  size_t cap = ifp->mtu - hlen;
+  size_t room = ifp->tx.len - (ifp->framesize - ifp->l2mtu) - hlen;
+
+  return len > cap || len > room;
+}
+
+static bool bsd_udp_queue(struct mg_connection *c, const void *buf,
+                          size_t len) {
+  // One raw datagram occupies c->send until write_conn() drains it.
+  return mg_iobuf_add(&c->send, c->send.len, buf, len) == len;
+}
+
+static size_t bsd_recv(struct mg_bsd_sock *s, void *buf, size_t len,
+                       int flags, struct sockaddr *src, socklen_t *addrlen) {
+  struct mg_connection *c = s->c;
+  size_t n;
+
+  if (!s->is_udp) {
+    n = c->recv.len < len ? c->recv.len : len;
+    memcpy(buf, c->recv.buf, n);
+    if (!(flags & MSG_PEEK)) mg_iobuf_del(&c->recv, 0, n);
+  } else {
+    n = c->recv.len < len ? c->recv.len : len;
+    memcpy(buf, c->recv.buf, n);
+    if (src != NULL && addrlen != NULL) {
+      struct sockaddr_in *sa = (struct sockaddr_in *) src;
+      sa->sin_family = AF_INET;
+      sa->sin_port = c->rem.port;
+      sa->sin_addr.s_addr = c->rem.addr.ip4;
+      *addrlen = sizeof(*sa);
+    }
+    if (!(flags & MSG_PEEK)) mg_iobuf_del(&c->recv, 0, c->recv.len);
+  }
+  return n;
 }
 
 #if MG_ENABLE_FREERTOS
@@ -482,9 +523,10 @@ static int bsd_ready(struct mg_bsd_sock *s) {
   if (s->is_shut_rd || s->c->recv.len > 0 || s->c->is_draining)
     ready |= BSD_READ;
   if (s->is_shut_wr) ready |= BSD_ERROR;
-  if (!s->is_shut_wr && !s->is_udp && !s->c->is_connecting &&
-      !s->c->is_closing && !s->c->is_draining)
-    ready |= BSD_WRITE;  // Established TCP socket
+  if (!s->is_shut_wr && (s->is_udp || !s->c->is_connecting) &&
+      !s->c->is_closing && !s->c->is_draining &&
+      (!s->is_udp || s->c->send.len == 0))
+    ready |= BSD_WRITE;  // UDP socket or established TCP socket
   return ready;
 }
 
@@ -498,7 +540,7 @@ static void bsd_close(struct mg_bsd_sock *s) {
     if (t->orphan && t->listener == s) {
       if (t->c != NULL) {
         t->c->fn_data = NULL;
-        mg_close_conn(t->c);
+        t->c->is_draining = 1;
         t->c = NULL;
       }
       memset(t, 0, sizeof(*t));  // Release orphan
@@ -506,7 +548,7 @@ static void bsd_close(struct mg_bsd_sock *s) {
   }
   if (s->c != NULL) {
     s->c->fn_data = NULL;
-    mg_close_conn(s->c);
+    s->c->is_draining = 1;
     s->c = NULL;
   }
   memset(s, 0, sizeof(*s));  // Release socket
@@ -696,8 +738,8 @@ static bool bsd_run(struct mg_bsd_cmd *cmd) {
         cmd->result = -1, cmd->err = ECONNREFUSED;
         return true;
       }
-      if (!c->is_connecting) {
-        cmd->result = 0;
+      if (s->is_udp || !c->is_connecting) {
+        cmd->result = 0;  // UDP may still resolve ARP; TCP waits for SYN/SYN-ACK
         return true;
       }
       if (s->nonblock) {
@@ -722,11 +764,8 @@ static bool bsd_run(struct mg_bsd_cmd *cmd) {
         return true;
       }
       if (c->recv.len > 0) {
-        size_t n = cmd->op_recv.len;
-        if (c->recv.len < n) n = c->recv.len;
-        memcpy(cmd->op_recv.buf, c->recv.buf, n);
-        if (!(cmd->op_recv.flags & MSG_PEEK)) mg_iobuf_del(&c->recv, 0, n);
-        cmd->result = (int) n;
+        cmd->result = (int) bsd_recv(s, cmd->op_recv.buf, cmd->op_recv.len,
+                                     cmd->op_recv.flags, NULL, NULL);
         return true;
       }
       if (s->err != 0) {
@@ -750,7 +789,25 @@ static bool bsd_run(struct mg_bsd_cmd *cmd) {
       } else if (s->is_shut_wr || (c = s->c) == NULL || s->err != 0 ||
                  c->is_closing || c->is_draining) {
         cmd->result = -1, cmd->err = EPIPE;
-      } else if (mg_send(c, cmd->op_send.buf, cmd->op_send.len)) {
+      } else if (c == NULL || (s->is_udp && !c->is_client)) {
+        cmd->result = -1, cmd->err = s->is_udp ? EDESTADDRREQ : EPIPE;
+      } else if (s->is_udp && cmd->op_send.len == 0) {
+        cmd->result = 0;
+      } else if (s->is_udp && bsd_udp_too_big(c, cmd->op_send.len)) {
+        cmd->result = -1, cmd->err = EMSGSIZE;
+      } else if (s->is_udp && c->send.len > 0) {
+        if (s->nonblock || (cmd->op_send.flags & MSG_DONTWAIT)) {
+          cmd->result = -1, cmd->err = EAGAIN;
+        } else {
+#if MG_ENABLE_FREERTOS
+          return false;  // One UDP datagram is pending, wait
+#else
+          cmd->result = -1, cmd->err = EAGAIN;
+#endif
+        }
+      } else if ((s->is_udp
+                      ? bsd_udp_queue(c, cmd->op_send.buf, cmd->op_send.len)
+                      : mg_send(c, cmd->op_send.buf, cmd->op_send.len))) {
         cmd->result = (int) cmd->op_send.len;
       } else if (s->nonblock || (cmd->op_send.flags & MSG_DONTWAIT)) {
         cmd->result = -1, cmd->err = EAGAIN;
@@ -767,25 +824,49 @@ static bool bsd_run(struct mg_bsd_cmd *cmd) {
 
       if ((s = bsd_get(cmd->op_sendto.fd)) == NULL) {
         cmd->result = -1, cmd->err = EBADF;
+      } else if (!s->is_udp) {
+        cmd->result = -1, cmd->err = EOPNOTSUPP;
       } else if ((err = bsd_addr4(cmd->op_sendto.addr,
                                   cmd->op_sendto.addrlen)) != 0) {
         cmd->result = -1, cmd->err = err;
       } else if (s->is_shut_wr || (c = s->c) == NULL || s->err != 0 ||
                  c->is_closing || c->is_draining) {
         cmd->result = -1, cmd->err = EPIPE;
+      } else if (c->is_client) {
+        cmd->result = -1, cmd->err = EISCONN;
       } else {
         const struct sockaddr_in *sa =
             (const struct sockaddr_in *) cmd->op_sendto.addr;
-        c->rem.port = sa->sin_port;
-        c->rem.addr.ip4 = sa->sin_addr.s_addr;
-        c->rem.is_ip6 = false;
-        if (mg_send(c, cmd->op_sendto.buf, cmd->op_sendto.len)) {
-          cmd->result = (int) cmd->op_sendto.len;
+        if (cmd->op_sendto.len == 0) {
+          cmd->result = 0;
+        } else if (bsd_udp_too_big(c, cmd->op_sendto.len)) {
+          cmd->result = -1, cmd->err = EMSGSIZE;
+        } else if (c->send.len == 0) {
+          struct mg_addr rem = c->rem;
+          bool resolve = rem.is_ip6 || rem.addr.ip4 != sa->sin_addr.s_addr;
+          c->rem.port = sa->sin_port;
+          c->rem.addr.ip4 = sa->sin_addr.s_addr;
+          c->rem.is_ip6 = false;
+          if (bsd_udp_queue(c, cmd->op_sendto.buf, cmd->op_sendto.len)) {
+            if (resolve) mg_connect_resolved(c);
+            cmd->result = (int) cmd->op_sendto.len;
+          } else {
+            c->rem = rem;
+            if (s->nonblock || (cmd->op_sendto.flags & MSG_DONTWAIT)) {
+              cmd->result = -1, cmd->err = EAGAIN;
+            } else {
+#if MG_ENABLE_FREERTOS
+              return false;  // No send buffer space yet, wait
+#else
+              cmd->result = -1, cmd->err = EAGAIN;
+#endif
+            }
+          }
         } else if (s->nonblock || (cmd->op_sendto.flags & MSG_DONTWAIT)) {
           cmd->result = -1, cmd->err = EAGAIN;
         } else {
 #if MG_ENABLE_FREERTOS
-          return false;  // No send buffer space yet, wait
+          return false;  // One UDP datagram is pending, wait
 #else
           cmd->result = -1, cmd->err = EAGAIN;
 #endif
@@ -796,6 +877,9 @@ static bool bsd_run(struct mg_bsd_cmd *cmd) {
     case BSD_OP_RECVFROM:
       if ((s = bsd_get(cmd->op_recvfrom.fd)) == NULL) {
         cmd->result = -1, cmd->err = EBADF;
+        return true;
+      } else if (!s->is_udp) {
+        cmd->result = -1, cmd->err = EOPNOTSUPP;
         return true;
       }
       if (s->is_shut_rd) {
@@ -808,25 +892,11 @@ static bool bsd_run(struct mg_bsd_cmd *cmd) {
         return true;
       }
       if (c->recv.len > 0) {
-        size_t n = cmd->op_recvfrom.len;
-
-        if (cmd->op_recvfrom.src != NULL &&
-            (cmd->op_recvfrom.addrlen == NULL ||
-             *cmd->op_recvfrom.addrlen < sizeof(struct sockaddr_in))) {
-          cmd->result = -1, cmd->err = EINVAL;
-          return true;
-        }
-        if (c->recv.len < n) n = c->recv.len;
-        memcpy(cmd->op_recvfrom.buf, c->recv.buf, n);
-        if (!(cmd->op_recvfrom.flags & MSG_PEEK)) mg_iobuf_del(&c->recv, 0, n);
-        if (cmd->op_recvfrom.src != NULL && cmd->op_recvfrom.addrlen != NULL) {
-          struct sockaddr_in *sa = (struct sockaddr_in *) cmd->op_recvfrom.src;
-          sa->sin_family = AF_INET;
-          sa->sin_port = c->rem.port;
-          sa->sin_addr.s_addr = c->rem.addr.ip4;
-          *cmd->op_recvfrom.addrlen = sizeof(*sa);
-        }
-        cmd->result = (int) n;
+        cmd->result = (int) bsd_recv(s, cmd->op_recvfrom.buf,
+                                     cmd->op_recvfrom.len,
+                                     cmd->op_recvfrom.flags,
+                                     cmd->op_recvfrom.src,
+                                     cmd->op_recvfrom.addrlen);
         return true;
       }
       if (s->err != 0) {
@@ -1358,6 +1428,7 @@ void mg_bsd_poll(struct mg_mgr *mgr) {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/dash.c"
 #endif
+
 
 
 
@@ -1919,6 +1990,12 @@ void mg_dash_ev_handler(struct mg_connection *c, int ev, void *ev_data) {
   if (ev == MG_EV_OPEN) {
     d->dash = dash;
     // c->is_hexdumping = 1;
+  } else if (ev == MG_EV_ACCEPT && c->is_tls) {
+    struct mg_tls_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.cert = dash->tls_cert, opts.key = dash->tls_key;
+    if (dash->tls_cert.len == 0) c->is_closing = 1;  // No cert: refuse
+    else mg_tls_init(c, &opts);
   } else if (ev == MG_EV_CLOSE && c->is_listening) {
     mg_dash_delete_users(c->mgr, dash);
   } else if (ev == MG_EV_HTTP_HDRS && d->marker == 0) {
@@ -2146,12 +2223,13 @@ bool mg_dns_parse(const uint8_t *buf, size_t len, struct mg_dns_message *dm) {
   dm->txnid = mg_ntohs(h->txnid);
   is_response = mg_ntohs(h->flags) & 0x8000;
 
-  for (i = 0; i < mg_ntohs(h->num_questions); i++) {
+  for (i = 0; i < mg_ntohs(h->num_questions); i++) { // advance past queries
     if ((n = mg_dns_parse_rr(buf, len, ofs, true, &rr)) == 0) return false;
     // MG_INFO(("Q %lu %lu %hu/%hu", ofs, n, rr.atype, rr.aclass));
+    dm->addr.is_ip6 = (rr.atype == MG_DNS_RTYPE_AAAA);
     mg_dns_parse_name(buf, len, ofs, dm->name, sizeof(dm->name));
     ofs += n;
-  }
+  } // on unresolved responses, we got the name and query type, at least
 
   if (!is_response) {
     // For queries, there is no need to parse the answers. In this way,
@@ -2450,7 +2528,7 @@ static void handle_mdns_query(struct mg_connection *c) {
   n = mg_dns_parse_rr(c->recv.buf, c->recv.len, 12, true, &rr);
   MG_VERBOSE(("mDNS request parsed, result=%d", (int) n));
   if (n > 0) {
-    // RFC-6762 Appendix C, RFC2181 11: m(n + 1-63), max 255 + 0x0
+    // RFC-6762 Appendix C, RFC-2181 11: m(n + 1-63), max 255 + 0x0
     uint8_t buf[sizeof(struct mg_dns_header) + 256 + sizeof(mdns_answer) + 4];
     struct mg_dns_header *h = (struct mg_dns_header *) buf;
     uint8_t *p = &buf[sizeof(*h)];
@@ -2609,7 +2687,7 @@ static void handle_mdns_response(struct mg_connection *c) {
   struct mg_dns_rr rr, rr_[5]; // A, PTR, SRV, TXT, AAAA, in that order
   struct mg_mdns_resp resp;
   size_t n, i, num, answers, roff_[5], roff = 12;  // offset 12 is header size
-  // RFC-6762 Appendix C, RFC2181 11: m(n + 1-63), max 255 + 0x0
+  // RFC-6762 Appendix C, RFC-2181 11: m(n + 1-63), max 255 + 0x0
   char name[256], srvcproto[256], instance[256], host[256];
   uint16_t atype = 0;
   answers = mg_ntohs(rh->num_answers);
@@ -2882,99 +2960,112 @@ void mg_error(struct mg_connection *c, const char *fmt, ...) {
 
 
 
-#ifdef MG_OTA_PUBLIC_KEY
-
-
-#endif
-
-#if MG_OTA != MG_OTA_NONE && MG_OTA != MG_OTA_CUSTOM
-
-static char *s_addr;      // Current address to write to
-static size_t s_size;     // Firmware size to flash. In-progress indicator
-static uint32_t s_crc32;  // Firmware checksum
-
-bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash) {
-  bool ok = false;
-  if (s_size) {
-    MG_ERROR(("OTA already in progress. Call mg_ota_end()"));
-  } else {
-    size_t half = flash->size / 2;
-    s_crc32 = 0;
-    s_addr = (char *) flash->start + half;
-    MG_DEBUG(("FW %lu bytes, max %lu", new_firmware_size, half));
-    if (new_firmware_size < half) {
-      ok = true;
-      s_size = new_firmware_size;
-      MG_INFO(("Starting OTA, firmware size %lu", s_size));
-    } else {
-      MG_ERROR(("Firmware %lu is too big to fit %lu", new_firmware_size, half - flash->align));
-    }
-  }
-  return ok;
+// Read function for memory-mapped (XIP) flash, usable as mg_flash read_fn
+bool mg_flash_read_xip(void *addr, void *buf, size_t len) {
+  memmove(buf, addr, len);
+  return true;
 }
 
-bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash) {
-  bool ok = false;
-  if (s_size == 0) {
-    MG_ERROR(("OTA is not started, call mg_ota_begin()"));
-  } else if (s_addr + MG_ROUND_UP(len, flash->align) >
-             (char *) flash->start + flash->size) {
-    MG_ERROR(("Flash overflow: attempting to write past the flash boundary"));
-  } else {
-    size_t len_aligned_down = MG_ROUND_DOWN(len, flash->align);
-    if (len_aligned_down) ok = flash->write_fn(s_addr, buf, len_aligned_down);
-    if (len_aligned_down < len) {
-      size_t left = len - len_aligned_down;
-      char tmp[flash->align];
-      memset(tmp, 0xff, sizeof(tmp));
-      memcpy(tmp, (char *) buf + len_aligned_down, left);
-      ok = flash->write_fn(s_addr + len_aligned_down, tmp, sizeof(tmp));
-    }
-    s_crc32 = mg_crc32(s_crc32, (char *) buf, len);  // Update CRC
-    MG_DEBUG(("%#x %p %lu -> %d", s_addr - len, buf, len, ok));
-    s_addr += len;
-  }
-  return ok;
+// JEDEC SPI NOR commands
+#define MG_SPI_FLASH_WREN 0x06  // Write enable
+#define MG_SPI_FLASH_RDSR 0x05  // Read status register: bit 0 busy, 1 WEL
+#define MG_SPI_FLASH_READ 0x03  // Read data
+#define MG_SPI_FLASH_PP 0x02    // Page program
+#define MG_SPI_FLASH_SE 0x20    // 4k sector erase
+#define MG_SPI_FLASH_RDID 0x9f  // Read JEDEC ID: vendor, type, log2(size)
+#define MG_SPI_FLASH_RDP 0xab   // Release from deep power-down
+#define MG_SPI_FLASH_SECSZ 4096
+#define MG_SPI_FLASH_PAGESZ 256
+
+// Sends cmd, then a 3-byte address if use_addr is true, then writes wbuf or
+// reads into rbuf, len bytes, in one chip-select cycle
+static void spi_flash_cmd(struct mg_spi *spi, uint8_t cmd, bool use_addr,
+                          size_t addr, const void *wbuf, void *rbuf,
+                          size_t len) {
+  uint8_t hdr[4] = {cmd, (uint8_t) (addr >> 16), (uint8_t) (addr >> 8),
+                    (uint8_t) addr};
+  spi->begin(spi->spi);
+  spi->txn(spi->spi, hdr, NULL, use_addr ? 4 : 1);
+  if (len > 0) spi->txn(spi->spi, (uint8_t *) wbuf, (uint8_t *) rbuf, len);
+  spi->end(spi->spi);
 }
 
-bool mg_ota_flash_end(struct mg_flash *flash) {
-  char *base = (char *) flash->start + flash->size / 2;
-  bool ok = false;
-  int prev_state = MG_OTA_STATE_GET();
-  if (s_size) {
-    size_t size = (size_t) (s_addr - base);
-    uint32_t crc32 = mg_crc32(0, base, s_size);
-    if (size == s_size && crc32 == s_crc32) ok = true;
-    MG_DEBUG(("CRC: %x/%x, size: %lu/%lu, status: %s", s_crc32, crc32, s_size,
-              size, ok ? "ok" : "fail"));
-#ifdef MG_OTA_PUBLIC_KEY
-    if (ok) {
-      bool signed_fw = s_size > 68 &&
-                       memcmp((uint8_t *) base + s_size - 4, "MGSG", 4) == 0;
-      if (signed_fw) {
-        static const uint8_t s_pubkey[] = MG_OTA_PUBLIC_KEY;
-        uint8_t hash[32];
-        size_t fw_size = s_size - 68;  // strip 64-byte sig + 4-byte magic
-        mg_sha256(hash, (uint8_t *) base, fw_size);
-        ok = mg_p256_verify(s_pubkey, hash, sizeof(hash),
-                            (uint8_t *) base + fw_size) == 1;
-        MG_INFO(("Signature: %s", ok ? "ok" : "fail"));
-      } else {
-        ok = false;
-        MG_ERROR(("Unsigned firmware rejected"));
-      }
-    }
-#endif
-    s_size = 0;
-    if (ok) MG_OTA_STATE_SET(MG_OTA_TESTING);
-    if (ok) ok = flash->swap_fn();
-    if (!ok) MG_OTA_STATE_SET(prev_state); // undo state in case of failure
-  }
-  MG_INFO(("Finishing OTA: %s", ok ? "ok" : "fail"));
-  return ok;
+// Returns the status register
+static uint8_t spi_flash_status(struct mg_spi *spi) {
+  uint8_t sr = 0xff;
+  spi_flash_cmd(spi, MG_SPI_FLASH_RDSR, false, 0, NULL, &sr, 1);
+  return sr;
 }
 
-#endif
+// Waits up to ms milliseconds for a program or erase to finish
+static bool spi_flash_wait(struct mg_spi *spi, uint64_t ms) {
+  uint64_t deadline = mg_millis() + ms + 1;
+  while (spi_flash_status(spi) & 1) {
+    if (mg_millis() > deadline) {
+      MG_ERROR(("SPI flash timeout"));
+      return false;
+    }
+  }
+  return true;
+}
+
+// Sends write enable. Returns false if the chip did not set WEL, e.g. there
+// is no chip, or it ignores writes
+static bool spi_flash_wren(struct mg_spi *spi) {
+  spi_flash_cmd(spi, MG_SPI_FLASH_WREN, false, 0, NULL, NULL, 0);
+  if ((spi_flash_status(spi) & 3) == 2) return true;
+  MG_ERROR(("SPI flash write enable failed"));
+  return false;
+}
+
+// Wakes the chip and reads its ID. Sets size from the ID, max 16 MB
+bool mg_spi_flash_init(struct mg_spi *spi, size_t *size) {
+  uint8_t id[3] = {0, 0, 0};
+  uint64_t t;
+  spi_flash_cmd(spi, MG_SPI_FLASH_RDP, false, 0, NULL, NULL, 0);
+  t = mg_millis() + 2;  // Wake-up takes microseconds
+  while (mg_millis() < t) (void) 0;
+  spi_flash_cmd(spi, MG_SPI_FLASH_RDID, false, 0, NULL, id, sizeof(id));
+  if (id[0] == 0 || id[0] == 0xff || id[2] < 0x10 || id[2] > 0x20) {
+    MG_ERROR(("No SPI flash, ID %02x %02x %02x", id[0], id[1], id[2]));
+    return false;
+  }
+  if (id[2] > 0x18) {
+    MG_INFO(("SPI flash: 3-byte addresses, using the first 16 MB"));
+    id[2] = 0x18;
+  }
+  *size = (size_t) 1 << id[2];
+  MG_INFO(("SPI flash %02x %02x, %lu bytes", id[0], id[1],
+           (unsigned long) *size));
+  return true;
+}
+
+// Reads len bytes at flash offset ofs into buf
+bool mg_spi_flash_read(struct mg_spi *spi, size_t ofs, void *buf, size_t len) {
+  spi_flash_cmd(spi, MG_SPI_FLASH_READ, true, ofs, NULL, buf, len);
+  return true;
+}
+
+// Writes len bytes at flash offset ofs, a page at most per program command.
+// Erases each 4k sector when the write reaches its start
+bool mg_spi_flash_write(struct mg_spi *spi, size_t ofs, const void *buf,
+                        size_t len) {
+  const uint8_t *p = (const uint8_t *) buf;
+  while (len > 0) {
+    size_t n = MG_SPI_FLASH_PAGESZ - ofs % MG_SPI_FLASH_PAGESZ;
+    if (n > len) n = len;
+    if (ofs % MG_SPI_FLASH_SECSZ == 0) {
+      if (!spi_flash_wren(spi)) return false;
+      spi_flash_cmd(spi, MG_SPI_FLASH_SE, true, ofs, NULL, NULL, 0);
+      if (!spi_flash_wait(spi, 1000)) return false;  // Chips differ, 20-400 ms
+    }
+    if (!spi_flash_wren(spi)) return false;
+    spi_flash_cmd(spi, MG_SPI_FLASH_PP, true, ofs, p, NULL, n);
+    if (!spi_flash_wait(spi, 50)) return false;  // Usually 3 ms max
+    ofs += n, p += n, len -= n;
+  }
+  return true;
+}
 
 #ifdef MG_ENABLE_LINES
 #line 1 "src/fmt.c"
@@ -4162,6 +4253,9 @@ size_t mg_print_crash_record(void (*fn)(char, void *), void *arg, va_list *ap) {
 
 
 
+static const char s_text_hdrs[] = "Content-Type: text/plain; charset=utf-8\r\n"
+                                  "X-Content-Type-Options: nosniff\r\n";
+
 static int mg_ncasecmp(const char *s1, const char *s2, size_t len) {
   int diff = 0;
   if (len > 0) do {
@@ -4345,8 +4439,10 @@ int mg_http_get_request_len(const unsigned char *buf, size_t buf_len) {
   for (i = 0; i < buf_len; i++) {
     if (!isok(buf[i])) return -1;
     if ((i > 0 && buf[i] == '\n' && buf[i - 1] == '\n') ||
-        (i > 3 && buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n'))
+        (i > 3 && buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n')) {
+      if (i >= (size_t) (~0U >> 1)) return -1;
       return (int) i + 1;
+    }
   }
   return 0;
 }
@@ -4430,14 +4526,15 @@ static bool mg_http_parse_headers(const char *s, const char *end,
 
 int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
   int is_response, req_len = mg_http_get_request_len((unsigned char *) s, len);
-  const char *end = s == NULL ? NULL : s + req_len, *qs;  // Cannot add to NULL
+  const char *end, *qs;
   const struct mg_str *cl;
   size_t n;
   bool version_prefix_valid;
 
   memset(hm, 0, sizeof(*hm));
   if (req_len <= 0) return req_len;
-
+  end = s == NULL ? NULL : s + req_len;  // Cannot add to NULL
+  
   hm->message.buf = hm->head.buf = (char *) s;
   hm->body.buf = (char *) end;
   hm->head.len = (size_t) req_len;
@@ -4486,6 +4583,7 @@ int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
   if (cl != NULL) {
     if (mg_to_size_t(*cl, &hm->body.len) == false) return -1;
     hm->message.len = (size_t) req_len + hm->body.len;
+    if (hm->message.len < (size_t) req_len) return -1;  // Overflow
   }
 
   // mg_http_parse() is used to parse both HTTP requests and HTTP
@@ -4505,7 +4603,6 @@ int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
     hm->body.len = 0;
     hm->message.len = (size_t) req_len;
   }
-  if (hm->message.len < (size_t) req_len) return -1;  // Overflow protection
 
   return req_len;
 }
@@ -5095,25 +5192,28 @@ void mg_http_creds(struct mg_http_message *hm, char *user, size_t userlen,
   }
 }
 
-static struct mg_str stripquotes(struct mg_str s) {
-  return s.len > 1 && s.buf[0] == '"' && s.buf[s.len - 1] == '"'
-             ? mg_str_n(s.buf + 1, s.len - 2)
-             : s;
-}
-
 struct mg_str mg_http_get_header_var(struct mg_str s, struct mg_str v) {
   size_t i;
-  for (i = 0; v.len > 0 && i + v.len + 2 < s.len; i++) {
-    if (s.buf[i + v.len] == '=' && memcmp(&s.buf[i], v.buf, v.len) == 0) {
+  bool quoted = false;
+  for (i = 0; v.len > 0 && i < s.len; i++) {
+    if (quoted && s.buf[i] == '\\' && i + 1 < s.len) {
+      i++;
+    } else if (s.buf[i] == '"') {
+      quoted = !quoted;
+    } else if (!quoted && v.len < s.len - i &&
+               (i == 0 || s.buf[i - 1] == ';' || s.buf[i - 1] == ',' ||
+                s.buf[i - 1] == ' ' || s.buf[i - 1] == '\t') &&
+               s.buf[i + v.len] == '=' &&
+               memcmp(&s.buf[i], v.buf, v.len) == 0) {
       const char *p = &s.buf[i + v.len + 1], *b = p, *x = &s.buf[s.len];
       int q = p < x && *p == '"' ? 1 : 0;
       while (p < x &&
-             (q ? p == b || *p != '"' : *p != ';' && *p != ' ' && *p != ','))
+             (q ? p == b || *p != '"' : *p != ';' && *p != ' ' && *p != ',')) {
+        if (q && *p == '\\' && p + 1 < x) p++;
         p++;
-      // MG_INFO(("[%.*s] [%.*s] [%.*s]", (int) s.len, s.buf, (int) v.len,
-      // v.buf, (int) (p - b), b));
-      return stripquotes(mg_str_n(b,
-        (size_t) (p - b + (q && p < x && *p == '"' ? 1 : 0))));
+      }
+      if (q && p < x) return mg_str_n(b + 1, (size_t) (p - b - 1));
+      return mg_str_n(b, (size_t) (p - b));
     }
   }
   return mg_str_n(NULL, 0);
@@ -5139,13 +5239,13 @@ long mg_http_upload(struct mg_connection *c, struct mg_http_message *hm,
     mg_http_reply(c, 400, "", "file required");
     res = -1;
   } else if (mg_path_is_sane(mg_str(file)) == false) {
-    mg_http_reply(c, 400, "", "%s: invalid file", file);
+    mg_http_reply(c, 400, s_text_hdrs, "%s: invalid file", file);
     res = -2;
   } else if (offset < 0) {
     mg_http_reply(c, 400, "", "offset required");
     res = -3;
   } else if ((size_t) offset + hm->body.len > max_size) {
-    mg_http_reply(c, 400, "", "%s: over max size of %lu", path,
+    mg_http_reply(c, 400, s_text_hdrs, "%s: over max size of %lu", path,
                   (unsigned long) max_size);
     res = -4;
   } else {
@@ -5155,10 +5255,10 @@ long mg_http_upload(struct mg_connection *c, struct mg_http_message *hm,
     if (offset == 0) fs->rm(path);  // If offset if 0, truncate file
     fs->st(path, &current_size, NULL);
     if (offset > 0 && current_size != (size_t) offset) {
-      mg_http_reply(c, 400, "", "%s: offset mismatch", path);
+      mg_http_reply(c, 400, s_text_hdrs, "%s: offset mismatch", path);
       res = -5;
     } else if ((fd = mg_fs_open(fs, path, MG_FS_WRITE)) == NULL) {
-      mg_http_reply(c, 400, "", "open(%s)", path);
+      mg_http_reply(c, 400, s_text_hdrs, "open(%s)", path);
       res = -6;
     } else {
       res = offset + (long) fs->wr(fd->fd, hm->body.buf, hm->body.len);
@@ -5231,7 +5331,7 @@ void mg_http_stream_body(struct mg_connection *c, struct mg_http_message *hm,
                          void *user_data) {
   struct mg_upload_state *us = (struct mg_upload_state *) c->data;
   int code = 0;
-  size_t head_len = hm->head.len;
+  size_t ofs = (size_t) (hm->body.buf - (char *) c->recv.buf);
 
   // Catch upload requests early, without buffering whole body. Called on the
   // MG_EV_HTTP_HDRS event: we've received all HTTP headers but not necessarily
@@ -5270,7 +5370,7 @@ void mg_http_stream_body(struct mg_connection *c, struct mg_http_message *hm,
         mg_http_get_header(hm, "Expect") != NULL) {
       mg_http_reply(c, 100, NULL, "");  // If curl expects, we continue
     }
-    mg_iobuf_del(&c->recv, 0, head_len);  // Delete HTTP headers
+    mg_iobuf_del(&c->recv, 0, ofs);  // Delete data before the body
     mg_call(c, MG_EV_READ, &c->recv.len);  // Process the body bytes we have
   }
 }
@@ -5303,10 +5403,10 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
     size_t ofs = 0;  // Parsing offset
     // c->pfn_data is the "response generation in progress" marker. While it
     // is set, don't parse the next pipelined request, to keep responses in order
-    while (c->pfn_data == NULL && ofs < c->recv.len) {
+    while (!c->is_websocket && c->pfn_data == NULL && ofs < c->recv.len) {
       const char *buf = (char *) c->recv.buf + ofs;
       int n = mg_http_parse(buf, c->recv.len - ofs, &hm);
-      struct mg_str *te;  // Transfer - encoding header
+      struct mg_str *hcl, *te;  // Content-Length and Transfer-encoding headers
       bool is_chunked = false, is_http_1_0 = false;
       size_t old_len = c->recv.len;
       if (n < 0) {
@@ -5326,8 +5426,11 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
         c->pfn = NULL;
         return;
       }
-      if (ev == MG_EV_CLOSE) {  // If client did not set Content-Length
-        hm.message.len = c->recv.len - ofs;  // and closes now, deliver MSG
+      hcl = mg_http_get_header(&hm, "Content-Length");
+      if (ev == MG_EV_CLOSE && (hcl == NULL || c->is_client)) {
+        // - a server responded to HEAD with optional Content-Length (no body)
+        // - a client sent no Content-Length and closed --> deliver MSG
+        hm.message.len = c->recv.len - ofs;
         hm.body.len = hm.message.len - (size_t) (hm.body.buf - hm.message.buf);
       }
       is_http_1_0 =
@@ -5341,7 +5444,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
           mg_error(c, "Invalid Transfer-Encoding");  // See #2460
           return;
         }
-      } else if (mg_http_get_header(&hm, "Content-length") == NULL) {
+      } else if (hcl == NULL) {
         // #2593: HTTP packets must contain either Transfer-Encoding or
         // Content-length
         bool is_response = mg_ncasecmp(hm.method.buf, "HTTP/", 5) == 0;
@@ -5351,7 +5454,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
           // POST and PUT should include an entity body. Therefore, they should
           // contain a Content-length header (unless the body length is 0, in
           // which case it can be omitted). Other requests can also contain a
-          // body, but their content has no defined semantics (RFC 7231)
+          // body, but their content has no defined semantics (RFC-7231)
           // It is a non-chunked request, so the offset (ofs) is updated after
           // exiting this branch.
           if (hm.body.len != 0) require_content_len = true;
@@ -5663,7 +5766,7 @@ int mg_json_get(struct mg_str json, const char *path, int *toklen) {
 // Ditto for `{` and `}`. Hence +2 in the code below.
 #define MG_EOO(x)                                            \
   do {                                                       \
-    if (depth == ed && ci != ei) return MG_JSON_NOT_FOUND;   \
+    if (depth == ed && ci <= ei) return MG_JSON_NOT_FOUND;   \
     if (c != nesting[depth - 1] + 2) return MG_JSON_INVALID; \
     depth--;                                                 \
     MG_CHECKRET(x);                                          \
@@ -6040,7 +6143,8 @@ size_t mg_jwt_verify_es256(struct mg_str jwt, const struct mg_jwt_opts *opts,
 void mg_l2_init(struct mg_tcpip_if *ifp);
 bool mg_l2_poll(struct mg_tcpip_if *ifp, bool expired_1000ms);
 uint8_t *mg_l2_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
-                      uint8_t *src, uint8_t *dst, uint8_t *frame);
+                      uint8_t *src, uint8_t *dst, uint8_t *frame,
+                      uint8_t dscp);
 size_t mg_l2_trailer(struct mg_tcpip_if *ifp, size_t len, uint8_t *cur);
 bool mg_l2_rx(struct mg_tcpip_if *ifp, enum mg_l2proto *proto,
               struct mg_str *pay, struct mg_str *raw);
@@ -6059,7 +6163,7 @@ size_t mg_l2_driver_output(struct mg_tcpip_if *ifp, size_t len);
 // clang-format off
 extern void mg_l2_eth_init(struct mg_tcpip_if *);
 extern bool mg_l2_eth_poll(struct mg_tcpip_if *, bool);
-extern uint8_t *mg_l2_eth_header(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *);
+extern uint8_t *mg_l2_eth_header(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *, uint8_t);
 extern size_t mg_l2_eth_trailer(struct mg_tcpip_if *, size_t, uint8_t *);
 extern bool mg_l2_eth_rx(struct mg_tcpip_if *, enum mg_l2proto *, struct mg_str *, struct mg_str *);
 extern struct mg_l2addr *mg_l2_eth_getaddr(struct mg_tcpip_if *, uint8_t *);
@@ -6072,7 +6176,7 @@ extern uint8_t mg_l2_eth_ip6put(struct mg_l2addr *, uint8_t *);
 
 extern void mg_l2_ppp_init(struct mg_tcpip_if *);
 extern bool mg_l2_ppp_poll(struct mg_tcpip_if *, bool);
-extern uint8_t *mg_l2_ppp_header(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *);
+extern uint8_t *mg_l2_ppp_header(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *, uint8_t);
 extern size_t mg_l2_ppp_trailer(struct mg_tcpip_if *, size_t, uint8_t *);
 extern bool mg_l2_ppp_rx(struct mg_tcpip_if *, enum mg_l2proto *, struct mg_str *, struct mg_str *);
 extern struct mg_l2addr *mg_l2_ppp_getaddr(struct mg_tcpip_if *, uint8_t *);
@@ -6084,13 +6188,13 @@ extern uint8_t mg_l2_ppp_ip6put(struct mg_l2addr *, uint8_t *);
 #endif
 extern void mg_l2_pppoe_init(struct mg_tcpip_if *);
 extern bool mg_l2_pppoe_poll(struct mg_tcpip_if *, bool);
-extern uint8_t *mg_l2_pppoe_header(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *);
+extern uint8_t *mg_l2_pppoe_header(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *, uint8_t);
 extern size_t mg_l2_pppoe_trailer(struct mg_tcpip_if *, size_t, uint8_t *);
 extern bool mg_l2_pppoe_rx(struct mg_tcpip_if *, enum mg_l2proto *, struct mg_str *, struct mg_str *);
 
 typedef void (*l2_init_fn)(struct mg_tcpip_if *);
 typedef bool (*l2_poll_fn)(struct mg_tcpip_if *, bool);
-typedef uint8_t *((*l2_header_fn)(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *));
+typedef uint8_t *((*l2_header_fn)(struct mg_tcpip_if *, enum mg_l2proto, struct mg_l2addr *, struct mg_l2addr *, uint8_t *, uint8_t));
 typedef size_t (*l2_trailer_fn)(struct mg_tcpip_if *, size_t, uint8_t *);
 typedef bool (*l2_rx_fn)(struct mg_tcpip_if *, enum mg_l2proto *, struct mg_str *, struct mg_str *);
 typedef struct mg_l2addr (*(*l2_getaddr_fn)(struct mg_tcpip_if *, uint8_t *));
@@ -6133,9 +6237,10 @@ bool mg_l2_poll(struct mg_tcpip_if *ifp, bool expired_1000ms) {
 }
 
 uint8_t *mg_l2_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
-                      uint8_t *src, uint8_t *dst, uint8_t *frame) {
+                      uint8_t *src, uint8_t *dst, uint8_t *frame,
+                      uint8_t dscp) {
   return l2_header[ifp->l2type](ifp, proto, (struct mg_l2addr *) src,
-                                (struct mg_l2addr *) dst, frame);
+                                (struct mg_l2addr *) dst, frame, dscp);
 }
 
 size_t mg_l2_trailer(struct mg_tcpip_if *ifp, size_t len, uint8_t *frame) {
@@ -6249,7 +6354,7 @@ bool mg_l2_eth_poll(struct mg_tcpip_if *ifp, bool expired_1000ms) {
 
 uint8_t *mg_l2_eth_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
                           struct mg_l2addr *src, struct mg_l2addr *dst,
-                          uint8_t *frame) {
+                          uint8_t *frame, uint8_t dscp) {
   struct eth_data *d = &ifp->l2data.eth;
   struct eth *eth = (struct eth *) frame;
   uint8_t *hlp;
@@ -6261,7 +6366,8 @@ uint8_t *mg_l2_eth_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
   } else {  // Add 802.1Q tag
     struct qtag *qtag = (struct qtag *) &eth->type;
     qtag->tpid = mg_htons(0x8100);
-    qtag->tci = mg_htons(d->vlan_id);  // PCP = default (best-effort)
+    qtag->tci = mg_htons((uint16_t) ((d->vlan_id & 0x1fff) |  // VID + DEI
+                                     (dscp >> 3) << 13));     // RFC-9435 5.1.1
     hlp += sizeof(*qtag);
     MG_STORE_BE16(qtag + 1, eth_types[(unsigned int) proto]);
   }
@@ -6279,13 +6385,6 @@ size_t mg_l2_eth_trailer(struct mg_tcpip_if *ifp, size_t len, uint8_t *cur) {
 
 struct mg_l2addr *mg_l2_eth_mapip(enum mg_l2addrtype addrtype,
                                   struct mg_addr *addr);
-
-// Read an unaligned little-endian value from byte pointer p into a native integer.
-// Safe on architectures that forbid unaligned access (e.g. Cortex-M0).
-#define MG_LOAD_LE32(p)                           \
-  ((uint32_t) (((uint32_t) MG_U8P(p)[3] << 24U) | \
-               ((uint32_t) MG_U8P(p)[2] << 16U) | \
-               ((uint32_t) MG_U8P(p)[1] << 8U) | MG_U8P(p)[0]))
 
 bool mg_l2_eth_rx(struct mg_tcpip_if *ifp, enum mg_l2proto *proto,
                   struct mg_str *pay, struct mg_str *raw) {
@@ -6400,626 +6499,6 @@ uint8_t mg_l2_eth_ip6put(struct mg_l2addr *l2addr, uint8_t *opts) {
   return 1;
 }
 #endif
-
-#endif
-
-#ifdef MG_ENABLE_LINES
-#line 1 "src/l2_mesh.c"
-#endif
-// Copyright (c) 2026 Cesanta Software Limited
-// All rights reserved
-
-
-
-
-
-
-#if MG_ENABLE_TCPIP
-
-#define MGI_ETH_MAX 1514
-#define MGI_TX_DST_LEN 2
-
-// Mesh header, after the radio header: type, then burst: the fragment's
-// index << 4 | the last fragment's index. Common to every radio
-#define MG_MESH_HDR_LEN 2
-
-#define MG_MESH_FRAME_HDR_LEN (MG_802154_HEADER_LEN + MG_MESH_HDR_LEN)
-
-// MAC header, 9 bytes: frame control 0x8841, a data frame, PAN ID
-// compression, short destination and source addresses; sequence number, 0,
-// as nothing uses it yet; PAN ID; destination; source. Little endian, as
-// the standard says
-static void mgi_802154_print_hdr(const struct mg_radio *radio, uint8_t *buf,
-                                 uint16_t dst, uint16_t src) {
-  buf[0] = 0x41, buf[1] = 0x88, buf[2] = 0;
-  buf[3] = (uint8_t) MG_802154_PAN_ID;
-  buf[4] = (uint8_t) (MG_802154_PAN_ID >> 8);
-  buf[5] = (uint8_t) dst, buf[6] = (uint8_t) (dst >> 8);
-  buf[7] = (uint8_t) src, buf[8] = (uint8_t) (src >> 8);
-  (void) radio;
-}
-
-static size_t mgi_802154_parse_hdr(const struct mg_radio *radio,
-                                   const uint8_t *buf, size_t len,
-                                   uint16_t *dst, uint16_t *src) {
-  (void) radio;
-  if (len < MG_802154_HEADER_LEN || buf[0] != 0x41 || buf[1] != 0x88 ||
-      buf[3] != (uint8_t) MG_802154_PAN_ID ||
-      buf[4] != (uint8_t) (MG_802154_PAN_ID >> 8)) {
-    return 0;
-  }
-  *dst = (uint16_t) (buf[5] | buf[6] << 8);
-  *src = (uint16_t) (buf[7] | buf[8] << 8);
-  return MG_802154_HEADER_LEN;
-}
-
-const struct mg_radio mg_radio_802154 = {
-    "802.15.4",            // name
-    125,                   // max_frame_size: 127 minus FCS
-    250000,                // bitrate
-    8,                     // overhead
-    320,                   // slot_us
-    128,                   // cca_us
-    100,                   // turnaround_us
-    640,                   // ifs_us
-    3,                     // backoff_min
-    5,                     // backoff_max
-    true,                  // csma
-    MG_802154_HEADER_LEN,  // header_len
-    mgi_802154_print_hdr,  // print_hdr
-    mgi_802154_parse_hdr   // parse_hdr
-};
-
-static uint64_t mgi_mesh_b_airtime(size_t len) {
-  const struct mg_radio *radio = &mg_radio_802154;
-  return ((uint64_t) (len + radio->overhead) * 8000000 + radio->bitrate - 1) /
-         radio->bitrate;
-}
-
-// Each queue record holds a destination and a complete burst.
-static size_t mgi_mesh_b_queue(struct mg_mesh_node *node, struct mg_queue *q,
-                               const void *buf, size_t len, uint16_t dst,
-                               uint8_t type) {
-  const struct mg_radio *radio = &mg_radio_802154;
-  const uint8_t *eth = (const uint8_t *) buf;
-  size_t hdr = MG_MESH_FRAME_HDR_LEN, cap = radio->max_frame_size - hdr;
-  size_t frames, size, i;
-  char *record;
-  uint8_t *out;
-  if (len < 14 || len > MGI_ETH_MAX) return 0;
-  frames = (len + cap - 1) / cap;
-  size = MGI_TX_DST_LEN + len + frames * (1 + hdr);
-  if (mg_queue_next(q, NULL) == 0) mg_queue_init(q, q->buf, q->size);
-  if (mg_queue_book(q, &record, size) < size) return 0;
-  out = (uint8_t *) record;
-  *out++ = (uint8_t) (dst >> 8);
-  *out++ = (uint8_t) dst;
-  for (i = 0; i < frames; i++) {
-    size_t chunk = len - i * cap;
-    if (chunk > cap) chunk = cap;
-    *out++ = (uint8_t) (hdr + chunk);
-    radio->print_hdr(radio, out, dst, node->radio_address);
-    out[radio->header_len] = type;
-    out[radio->header_len + 1] = (uint8_t) (i << 4 | (frames - 1));
-    memcpy(out + hdr, eth + i * cap, chunk);
-    out += hdr + chunk;
-  }
-  mg_queue_add(q, size);
-  return len;
-}
-
-// Copyright (c) 2026 Cesanta Software Limited
-// All rights reserved
-
-#define MGI_JOIN_WINDOW_US 3000
-#define MGI_JOIN_TURN_US 192
-#define MGI_JOIN_JITTER_US 640
-#define MGI_DATA_QUEUE_SIZE 2048
-#define MGI_TX_RETRY_US 32
-// Our frames: the radio header, with the radio addresses, then the mesh
-// header MG_MESH_HDR_LEN, then the payload
-#define MGI_JOIN_UP_LEN \
-  (MG_MESH_FRAME_HDR_LEN + 6)  // MGI_JOIN_UP's payload: MAC addr
-#define MGI_MAX_FRAGMENTS 14
-
-enum { MGI_JOIN_DOWN = 1, MGI_JOIN_UP, MGI_DATA_DOWN, MGI_DATA_UP };
-
-enum { MGI_TURN_IDLE, MGI_TURN_JOIN, MGI_TURN_DATA };
-
-struct mgi_mesh_b_data {
-  uint8_t rx_buf[MGI_ETH_MAX];  // Ethernet frame being reassembled
-  uint8_t rx_expected;          // Expected index | last index, 0xff if idle
-  struct mg_mesh_node *node;    // Owner of the TCP/IP interface
-  struct mg_queue tx;           // One record per burst of RF fragments
-  size_t tx_offset;             // Next queued fragment; zero for an empty frame
-  uint64_t tx_at;               // Next fragment or JOIN transmission time
-  uint64_t deadline;            // End of the current JOIN or DATA turn
-  struct mgi_mesh_b_peer *fanout;    // Next broadcast recipient
-  char tx_buf[MGI_DATA_QUEUE_SIZE];  // Transmit queue storage
-  uint32_t random;                   // PRNG state for join timing
-  struct mgi_mesh_b_peer *members;   // Bridge membership list
-  struct mgi_mesh_b_peer *current;   // Member whose turn is active or next
-  int8_t missed_rounds;  // -1 after a grant; otherwise completed rounds missed
-  uint16_t coordinator;  // Coordinator radio address
-  uint8_t phase;         // MGI_TURN_IDLE, MGI_TURN_JOIN, or MGI_TURN_DATA
-};
-
-struct mgi_mesh_b_peer {
-  struct mgi_mesh_b_peer *next;  // Next member in round-robin order
-  uint16_t radio_address;        // Source address supplied in MGI_JOIN_UP
-  uint8_t mac[6];                // Ethernet MAC supplied in MGI_JOIN_UP
-  uint8_t misses;                // Turns in a row it did not answer
-};
-
-static uint32_t mgi_mesh_b_random(struct mg_mesh_node *node,
-                                  struct mgi_mesh_b_data *data) {
-  uint32_t *random = &data->random;
-  if (*random == 0) {
-    size_t i;
-    *random = (uint32_t) mg_now();
-    for (i = 0; i < 6; i++) *random = *random * 33u + node->radio->mac[i];
-    if (*random == 0) *random = 1;
-  }
-  *random ^= *random << 13;
-  *random ^= *random >> 17;
-  *random ^= *random << 5;
-  return *random;
-}
-
-static const struct mg_radio *const s_mesh_default_radio = &mg_radio_802154;
-
-// Read a frame's radio addresses to dst and src, see mg_radio::parse_hdr(), and
-// return its type, from the mesh header. 0: not a frame of ours
-static unsigned mgi_mesh_b_frame_parse(const uint8_t *frame, size_t len,
-                                       uint16_t *dst, uint16_t *src) {
-  if (len < MG_MESH_FRAME_HDR_LEN ||
-      s_mesh_default_radio->parse_hdr(s_mesh_default_radio, frame, len, dst,
-                                      src) !=
-          s_mesh_default_radio->header_len) {
-    return 0;
-  }
-  return frame[s_mesh_default_radio->header_len];
-}
-
-// Write a frame's headers: the radio's, to dst from src, then ours: type,
-// and burst: high nibble is the index, low nibble is the last index
-static void mgi_mesh_b_frame_header(uint8_t *frame, uint16_t dst, uint16_t src,
-                                    uint8_t type, uint8_t burst) {
-  size_t h = s_mesh_default_radio->header_len;
-  s_mesh_default_radio->print_hdr(s_mesh_default_radio, frame, dst, src);
-  frame[h] = type, frame[h + 1] = burst;
-}
-
-static bool mgi_mesh_b_control_send(struct mg_mesh_node *node, uint16_t dst,
-                                    uint8_t command) {
-  struct mg_tcpip_if *ifp = node->radio;
-  uint8_t frame[MGI_JOIN_UP_LEN] = {0};
-  size_t len = MG_MESH_FRAME_HDR_LEN;
-  mgi_mesh_b_frame_header(frame, dst, node->radio_address, command, 0);
-  if (command == MGI_JOIN_UP) {
-    memcpy(frame + MG_MESH_FRAME_HDR_LEN, node->radio->mac, 6);
-    len = MGI_JOIN_UP_LEN;
-  }
-  return node->now >= node->tx_at && node->tx(ifp, frame, len) == len;
-}
-
-static size_t mgi_mesh_b_fragment_capacity(void) {
-  return s_mesh_default_radio->max_frame_size - MG_MESH_FRAME_HDR_LEN;
-}
-
-static uint64_t mgi_mesh_b_burst_time(size_t len) {
-  size_t cap = mgi_mesh_b_fragment_capacity();
-  size_t frames = len == 0 ? 1 : (len + cap - 1) / cap;
-  return (frames - 1) *
-             (mgi_mesh_b_airtime(s_mesh_default_radio->max_frame_size) +
-              s_mesh_default_radio->ifs_us) +
-         mgi_mesh_b_airtime(MG_MESH_FRAME_HDR_LEN + len - (frames - 1) * cap);
-}
-
-static void mgi_mesh_b_tx_finish(struct mgi_mesh_b_data *data) {
-  if (data->tx_offset != 0) {
-    if (data->fanout != NULL) data->fanout = data->fanout->next;
-    if (data->fanout == NULL) {
-      size_t len = mg_queue_next(&data->tx, NULL);
-      mg_queue_del(&data->tx, len);
-    }
-  }
-  data->tx_offset = 0;
-  data->tx_at = (uint64_t) -1;
-}
-
-static void mgi_mesh_b_tx_step(struct mgi_mesh_b_data *data, uint64_t now) {
-  struct mg_mesh_node *node = data->node;
-  struct mg_tcpip_if *radio = node->radio;
-  uint8_t empty[MG_MESH_FRAME_HDR_LEN], *frame = empty;
-  size_t len = MG_MESH_FRAME_HDR_LEN, record_len = 0;
-  uint16_t dst;
-  uint8_t command;
-  if (now < data->tx_at) return;
-  if (now >= data->deadline) {
-    mgi_mesh_b_tx_finish(data);
-    return;
-  }
-  dst = node->lan == NULL ? data->coordinator : data->current->radio_address;
-  command = node->lan == NULL ? MGI_DATA_UP : MGI_DATA_DOWN;
-  if (data->tx_offset != 0) {
-    char *record;
-    uint8_t *part;
-    record_len = mg_queue_next(&data->tx, &record);
-    part = (uint8_t *) record + data->tx_offset;
-    len = part[0];
-    frame = part + 1;
-    s_mesh_default_radio->print_hdr(s_mesh_default_radio, frame, dst,
-                                    node->radio_address);
-  } else {
-    mgi_mesh_b_frame_header(frame, dst, node->radio_address, command, 0);
-  }
-  if (now < data->node->tx_at || data->node->tx(radio, frame, len) != len) {
-    data->tx_at = now + MGI_TX_RETRY_US;
-    return;
-  }
-  if (data->tx_offset == 0 || (data->tx_offset += len + 1) == record_len) {
-    mgi_mesh_b_tx_finish(data);
-  } else {
-    data->tx_at = now + mgi_mesh_b_airtime(len) + s_mesh_default_radio->ifs_us;
-  }
-}
-
-static void mgi_mesh_b_tx_begin(struct mgi_mesh_b_data *data, bool burst,
-                                uint64_t now, uint64_t deadline) {
-  data->phase = MGI_TURN_DATA;
-  data->tx_offset = burst ? MGI_TX_DST_LEN : 0;
-  data->tx_at = now;
-  data->deadline = deadline;
-}
-
-// Return the assembled length, zero for an empty frame, or -1 if incomplete
-// or invalid. Full non-final fragments make the write offset derivable.
-static int mgi_mesh_b_data_receive(struct mgi_mesh_b_data *data,
-                                   const uint8_t *frame, size_t len,
-                                   uint64_t now) {
-  unsigned burst = frame[MG_MESH_FRAME_HDR_LEN - 1], index = burst >> 4,
-           last = burst & 15;
-  size_t chunk = len - MG_MESH_FRAME_HDR_LEN,
-         cap = mgi_mesh_b_fragment_capacity();
-  size_t offset = index * cap;
-  if (index == 0) {
-    data->rx_expected = (uint8_t) burst;
-    if (data->node->lan == NULL)
-      data->deadline = now + mgi_mesh_b_burst_time(MGI_ETH_MAX) +
-                       2 * s_mesh_default_radio->ifs_us + MGI_JOIN_TURN_US;
-  }
-  if (last >= MGI_MAX_FRAGMENTS || index > last || burst != data->rx_expected ||
-      chunk > cap || now > data->deadline || (index < last && chunk != cap) ||
-      (last != 0 && chunk == 0) || offset + chunk > sizeof(data->rx_buf)) {
-    data->rx_expected = 0xff;
-    return -1;
-  }
-  memcpy(data->rx_buf + offset, frame + MG_MESH_FRAME_HDR_LEN, chunk);
-  if (index < last) {
-    data->rx_expected = (uint8_t) (burst + 0x10);
-    return -1;
-  }
-  data->rx_expected = 0xff;
-  return offset + chunk == 0 || offset + chunk >= 14 ? (int) (offset + chunk)
-                                                     : -1;
-}
-
-// Bridge scheduling and Ethernet forwarding.
-
-#define MGI_MAX_MISSES 3  // Turns in a row without an answer: remove the member
-
-static uint16_t mgi_mesh_b_join_field(const uint8_t *p) {
-  return (uint16_t) ((unsigned) p[0] * 256 + p[1]);
-}
-
-// Return chaddr for an Ethernet DHCP server reply, even when broadcast.
-static const uint8_t *mgi_mesh_b_dhcp_client(const uint8_t *frame, size_t len) {
-  size_t ip_len, ihl, udp_len;
-  const uint8_t *udp, *dhcp;
-  if (len < 34 || mgi_mesh_b_join_field(frame + 12) != 0x0800 ||
-      (frame[14] >> 4) != 4 || frame[23] != 17 ||
-      (mgi_mesh_b_join_field(frame + 20) & 0x3fff) != 0)
-    return NULL;
-  ip_len = mgi_mesh_b_join_field(frame + 16);
-  ihl = (size_t) (frame[14] & 15) * 4;
-  if (ihl < 20 || ip_len > len - 14 || ip_len < ihl + 8 + 240) return NULL;
-  udp = frame + 14 + ihl;
-  udp_len = mgi_mesh_b_join_field(udp + 4);
-  if (mgi_mesh_b_join_field(udp) != 67 ||
-      mgi_mesh_b_join_field(udp + 2) != 68 || udp_len < 8 + 240 ||
-      udp_len > ip_len - ihl)
-    return NULL;
-  dhcp = udp + 8;
-  if (dhcp[0] != 2 || dhcp[1] != 1 || dhcp[2] != 6 ||
-      memcmp(dhcp + 236, "\x63\x82\x53\x63", 4) != 0)
-    return NULL;
-  return dhcp + 28;
-}
-
-static size_t mgi_mesh_b_enqueue(struct mg_mesh_node *node, const void *buf,
-                                 size_t len) {
-  struct mgi_mesh_b_data *data = (struct mgi_mesh_b_data *) node->data;
-  const uint8_t *frame = (const uint8_t *) buf;
-  if (node->lan == NULL)
-    return mgi_mesh_b_queue(node, &data->tx, buf, len, data->coordinator,
-                            MGI_DATA_UP);
-  if (len >= 14 && len <= MGI_ETH_MAX) {
-    const uint8_t *client = mgi_mesh_b_dhcp_client(frame, len);
-    const uint8_t *dst = client == NULL ? frame : client;
-    bool multicast = client == NULL && (frame[0] & 1) != 0;
-    struct mgi_mesh_b_peer *peer;
-    for (peer = data->members; peer != NULL; peer = peer->next) {
-      if (multicast || memcmp(dst, peer->mac, 6) == 0) {
-        uint16_t addr = multicast ? 0xffffu : peer->radio_address;
-        return mgi_mesh_b_queue(node, &data->tx, buf, len, addr, MGI_DATA_DOWN);
-      }
-    }
-  }
-  return 0;
-}
-
-static void mgi_mesh_b_bridge_queue_lan(struct mg_mesh_node *bridge) {
-  struct mg_queue *rx = &bridge->lan->recv_queue;
-  char *buf;
-  size_t len;
-  while ((len = mg_queue_next(rx, &buf)) > 0) {
-    bridge->strategy->tx(bridge, buf, len);
-    mg_queue_del(rx, len);
-  }
-}
-
-static void mgi_mesh_b_bridge_rx(uint64_t now, struct mg_mesh_node *b,
-                                 const uint8_t *frame, size_t len) {
-  struct mgi_mesh_b_data *data = (struct mgi_mesh_b_data *) b->data;
-  struct mgi_mesh_b_peer *peer;
-  uint16_t dst = 0, src = 0;
-  unsigned command = mgi_mesh_b_frame_parse(frame, len, &dst, &src);
-  if (command == MGI_DATA_UP && dst == b->radio_address &&
-      data->phase == MGI_TURN_DATA && data->current != NULL &&
-      src == data->current->radio_address && now <= data->deadline) {
-    int received = mgi_mesh_b_data_receive(data, frame, len, now);
-    if (received < 0) return;
-    if (received != 0) {
-      b->lan->driver->tx(data->rx_buf, (size_t) received, b->lan);
-    }
-    data->current->misses = 0;
-    data->current = data->current->next;
-    data->phase = MGI_TURN_IDLE;
-    data->deadline = now;
-    return;
-  }
-  if (len != MGI_JOIN_UP_LEN || command != MGI_JOIN_UP ||
-      dst != b->radio_address || data->phase != MGI_TURN_JOIN ||
-      now >= data->deadline) {
-    return;
-  }
-  if (src == 0 || src == 0xffffu) return;
-  for (peer = data->members; peer != NULL; peer = peer->next) {
-    if (peer->radio_address == src) break;
-  }
-  if (peer == NULL) {
-    peer = (struct mgi_mesh_b_peer *) mg_calloc(1, sizeof(*peer));
-    if (peer == NULL) return;
-    peer->radio_address = src;
-    peer->next = data->members;
-    data->members = peer;
-  }
-  memcpy(peer->mac, frame + MG_MESH_FRAME_HDR_LEN, sizeof(peer->mac));
-}
-
-// Member peer did not answer its turn. After MGI_MAX_MISSES in a row, it is
-// gone: remove it, and its queued downlink frames
-static void mgi_mesh_b_member_missed(struct mgi_mesh_b_data *data,
-                                     struct mgi_mesh_b_peer *peer) {
-  if (++peer->misses < MGI_MAX_MISSES) return;
-  MG_INFO(("Member %M removed: no answer %d times", mg_print_mac, peer->mac,
-           MGI_MAX_MISSES));
-  if (data->fanout == peer) {
-    data->fanout = peer->next;
-    if (data->fanout == NULL) {
-      size_t len = mg_queue_next(&data->tx, NULL);
-      mg_queue_del(&data->tx, len);
-    }
-  }
-  LIST_DELETE(struct mgi_mesh_b_peer, &data->members, peer);
-  mg_free(peer);
-}
-
-// A broadcast occupies one record and is sent once to each member in list
-// order.
-static size_t mgi_mesh_b_bridge_burst(struct mgi_mesh_b_data *data,
-                                      struct mgi_mesh_b_peer *peer) {
-  char *record;
-  size_t len;
-  while ((len = mg_queue_next(&data->tx, &record)) != 0) {
-    uint16_t dst = mgi_mesh_b_join_field((const uint8_t *) record);
-    struct mgi_mesh_b_peer *member;
-    if (dst == 0xffffu) {
-      if (data->fanout == NULL) data->fanout = data->members;
-      return data->fanout == peer ? len : 0;
-    }
-    if (dst == peer->radio_address) return len;
-    for (member = data->members; member != NULL; member = member->next) {
-      if (member->radio_address == dst) return 0;
-    }
-    mg_queue_del(&data->tx, len);  // Its destination has left.
-  }
-  return 0;
-}
-
-static uint64_t mgi_mesh_b_queued_burst_time(struct mgi_mesh_b_data *data,
-                                             size_t len) {
-  char *record;
-  size_t frames;
-  if (len == 0) return mgi_mesh_b_burst_time(0);
-  mg_queue_next(&data->tx, &record);
-  // Fragment zero carries the final index. Count overhead and IFS per frame.
-  frames =
-      ((uint8_t) record[MGI_TX_DST_LEN + MG_MESH_FRAME_HDR_LEN] & 15u) + 1u;
-  return mgi_mesh_b_airtime(len - MGI_TX_DST_LEN - frames +
-                            (frames - 1) * s_mesh_default_radio->overhead) +
-         (frames - 1) * s_mesh_default_radio->ifs_us;
-}
-
-static void mgi_mesh_b_bridge_io(uint64_t now, struct mg_mesh_node *b) {
-  struct mgi_mesh_b_data *data = (struct mgi_mesh_b_data *) b->data;
-  mgi_mesh_b_bridge_queue_lan(b);
-  if (now >= data->deadline) {
-    if (data->tx_at != (uint64_t) -1) mgi_mesh_b_tx_finish(data);
-    if (data->phase == MGI_TURN_DATA && data->current != NULL) {
-      struct mgi_mesh_b_peer *peer = data->current;
-      data->current = peer->next;
-      mgi_mesh_b_member_missed(data, peer);
-    } else if (data->phase == MGI_TURN_JOIN) {
-      data->current = data->members;
-    }
-    data->phase = MGI_TURN_IDLE;
-    if (data->current != NULL) {
-      size_t burst = mgi_mesh_b_bridge_burst(data, data->current);
-      uint64_t down = mgi_mesh_b_queued_burst_time(data, burst);
-      data->rx_expected = 0xff;
-      mgi_mesh_b_tx_begin(data, burst != 0, now,
-                          now + down + mgi_mesh_b_burst_time(MGI_ETH_MAX) +
-                              2 * s_mesh_default_radio->ifs_us +
-                              MGI_JOIN_TURN_US);
-    } else if (mgi_mesh_b_control_send(b, 0xffffu, MGI_JOIN_DOWN)) {
-      data->phase = MGI_TURN_JOIN;
-      data->deadline = now + MGI_JOIN_WINDOW_US;
-    }
-    if (data->deadline <= now) data->deadline = now + MGI_JOIN_TURN_US;
-  }
-}
-
-static void mgi_mesh_b_bridge_free(struct mgi_mesh_b_data *data) {
-  while (data->members != NULL) {
-    struct mgi_mesh_b_peer *peer = data->members;
-    data->members = peer->next;
-    mg_free(peer);
-  }
-}
-
-static void mgi_mesh_b_node_rx(struct mg_mesh_node *n, uint64_t now,
-                               uint8_t *frame, size_t len) {
-  struct mgi_mesh_b_data *data = (struct mgi_mesh_b_data *) n->data;
-  uint16_t dst = 0, src = 0;
-  unsigned command = mgi_mesh_b_frame_parse(frame, len, &dst, &src);
-  if (command == MGI_JOIN_DOWN && len == MG_MESH_FRAME_HDR_LEN &&
-      dst == 0xffffu) {
-    if (n->joined && src == data->coordinator &&
-        ++data->missed_rounds >= MGI_MAX_MISSES) {
-      n->joined = false;
-      data->phase = MGI_TURN_IDLE;
-      data->tx_at = (uint64_t) -1;
-      data->tx_offset = 0;
-      data->rx_expected = 0xff;
-    }
-    if (!n->joined && (mgi_mesh_b_random(n, data) % 64) == 0) {
-      // Spread contenders across windows as well as within the reply window.
-      data->coordinator = src;
-      data->phase = MGI_TURN_JOIN;
-      data->tx_at = now + MGI_JOIN_TURN_US +
-                    mgi_mesh_b_random(n, data) % MGI_JOIN_JITTER_US;
-    }
-  } else if (command == MGI_DATA_DOWN && data->coordinator != 0 &&
-             dst == n->radio_address && src == data->coordinator) {
-    int received = mgi_mesh_b_data_receive(data, frame, len, now);
-    if (received < 0) return;
-    n->joined = true;
-    data->missed_rounds =
-        -1;  // This round had a grant; do not count it as missed.
-    if (received != 0) {
-      struct mg_tcpip_if *ifp = n->radio;
-      if (n->rx_len != 0 || (size_t) received > ifp->recv_queue.size) {
-        ifp->ndrop++;
-      } else {
-        memcpy(ifp->recv_queue.buf, data->rx_buf, (size_t) received);
-        n->rx_len = (size_t) received;
-      }
-    }
-    if (data->tx_at != (uint64_t) -1) mgi_mesh_b_tx_finish(data);
-    mgi_mesh_b_tx_begin(data, mg_queue_next(&data->tx, NULL) != 0, now,
-                        now + mgi_mesh_b_burst_time(MGI_ETH_MAX) +
-                            2 * s_mesh_default_radio->ifs_us +
-                            MGI_JOIN_TURN_US);
-  }
-}
-
-static void mgi_mesh_b_input(struct mg_mesh_node *node, void *buf, size_t len) {
-  uint64_t ready = node->now + node->strategy->radio->turnaround_us;
-  if (node->tx_at < ready) node->tx_at = ready;
-  node->next_tick = node->now;
-  if (node->lan != NULL)
-    mgi_mesh_b_bridge_rx(node->now, node, (const uint8_t *) buf, len);
-  else
-    mgi_mesh_b_node_rx(node, node->now, (uint8_t *) buf, len);
-}
-
-static void mgi_mesh_b_tick(struct mg_mesh_node *node, uint64_t now) {
-  struct mgi_mesh_b_data *data = (struct mgi_mesh_b_data *) node->data;
-  node->now = now;
-  if (node->lan != NULL) {
-    mgi_mesh_b_bridge_io(now, node);
-    mgi_mesh_b_tx_step(data, now);
-    node->next_tick = data->deadline;
-    if (data->tx_at < node->next_tick) node->next_tick = data->tx_at;
-    return;
-  }
-  if (data->phase == MGI_TURN_JOIN) {
-    if (data->tx_at <= now) {
-      if (now - data->tx_at <= MGI_JOIN_TURN_US && !node->joined)
-        mgi_mesh_b_control_send(node, data->coordinator, MGI_JOIN_UP);
-      data->tx_at = (uint64_t) -1;
-      data->phase = MGI_TURN_IDLE;
-    }
-  } else {
-    mgi_mesh_b_tx_step(data, now);
-  }
-  node->next_tick = data->tx_at;
-}
-
-static bool mgi_mesh_b_init(struct mg_mesh_node *node,
-                            struct mg_tcpip_if *radio, struct mg_tcpip_if *lan,
-                            uint16_t radio_address) {
-  struct mgi_mesh_b_data *data =
-      (struct mgi_mesh_b_data *) mg_calloc(1, sizeof(*data));
-  memset(node, 0, sizeof(*node));
-  node->radio = radio;
-  node->lan = lan;
-  node->radio_address = radio_address;
-  node->next_tick = (uint64_t) -1;
-  node->ram_used = node->ram_peak = sizeof(*node);
-  if (data == NULL) return false;
-  node->ram_used += sizeof(*data);
-  node->ram_peak = node->ram_used;
-  data->rx_expected = 0xff;
-  node->data = data;
-  data->node = node;
-  data->tx_at = (uint64_t) -1;
-  mg_queue_init(&data->tx, data->tx_buf, sizeof(data->tx_buf));
-  if (lan != NULL) node->next_tick = 0;
-  return true;
-}
-
-static void mgi_mesh_b_free(struct mg_mesh_node *node) {
-  struct mgi_mesh_b_data *data = (struct mgi_mesh_b_data *) node->data;
-  if (data == NULL) return;
-  mgi_mesh_b_bridge_free(data);
-  mg_free(data);
-  node->data = NULL;
-}
-
-const struct mg_mesh mg_mesh_default = {
-    "default",
-    mgi_mesh_b_init,
-    mgi_mesh_b_tick,
-    mgi_mesh_b_free,
-    mgi_mesh_b_enqueue,
-    mgi_mesh_b_input,
-    true,
-    true,
-    &mg_radio_802154,
-};
 
 #endif
 
@@ -7167,22 +6646,24 @@ static uint8_t *l2_ppp_header(enum mg_l2proto proto, uint8_t *p) {
 
 uint8_t *mg_l2_ppp_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
                           struct mg_l2addr *src, struct mg_l2addr *dst,
-                          uint8_t *frame) {
+                          uint8_t *frame, uint8_t dscp) {
   (void) ifp;
   (void) src;
   (void) dst;
+  (void) dscp;
   return l2_ppp_header(proto, hdlc_header(frame));
 }
 
 extern uint8_t *mg_l2_eth_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
                                  struct mg_l2addr *src, struct mg_l2addr *dst,
-                                 uint8_t *frame);
+                                 uint8_t *frame, uint8_t dscp);
 
 static uint8_t *pppoe_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
                              uint8_t code, uint16_t id, struct mg_l2addr *src,
-                             struct mg_l2addr *dst, uint8_t *frame) {
+                             struct mg_l2addr *dst, uint8_t *frame,
+                             uint8_t dscp) {
   struct pppoe *pppoe =
-      (struct pppoe *) mg_l2_eth_header(ifp, proto, src, dst, frame);
+      (struct pppoe *) mg_l2_eth_header(ifp, proto, src, dst, frame, dscp);
   pppoe->vertype = 0x11;
   pppoe->code = code;
   pppoe->id = id;
@@ -7191,10 +6672,10 @@ static uint8_t *pppoe_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
 
 uint8_t *mg_l2_pppoe_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
                             struct mg_l2addr *src, struct mg_l2addr *dst,
-                            uint8_t *frame) {
+                            uint8_t *frame, uint8_t dscp) {
   (void) dst;
   return l2_ppp_header(proto, pppoe_header(ifp, MG_TCPIP_L2PROTO_PPPoE_SESS, 0,
-                                           s_id, src, dst, frame));
+                                           s_id, src, dst, frame, dscp));
 }
 
 size_t mg_l2_ppp_trailer(struct mg_tcpip_if *ifp, size_t len, uint8_t *cur) {
@@ -7230,7 +6711,8 @@ static uint8_t *ppp_tx_frame_header(struct mg_tcpip_if *ifp, uint16_t proto) {
     return ppp_header(proto, hdlc_header(l2p));
   return ppp_header(proto, pppoe_header(ifp, MG_TCPIP_L2PROTO_PPPoE_SESS, 0,
                                         s_id, (struct mg_l2addr *) ifp->mac,
-                                        (struct mg_l2addr *) ifp->gwmac, l2p));
+                                        (struct mg_l2addr *) ifp->gwmac, l2p,
+                                        0));
 }
 static size_t ppp_tx_frame_trailer(struct mg_tcpip_if *ifp, size_t len,
                                    uint8_t *cur) {
@@ -7545,7 +7027,7 @@ static size_t pppoe_tx_frame(struct mg_tcpip_if *ifp, uint8_t code, uint16_t id,
                              struct mg_l2addr *dst) {
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   uint8_t *p = pppoe_header(ifp, MG_TCPIP_L2PROTO_PPPoE_DISC, code, id,
-                            (struct mg_l2addr *) ifp->mac, dst, l2p);
+                            (struct mg_l2addr *) ifp->mac, dst, l2p, 0);
   memmove(p, data, datasz);
   return mg_l2_driver_output(ifp, pppoe_trailer(ifp, datasz, p + datasz));
 }
@@ -7664,6 +7146,10 @@ bool mg_l2_pppoe_rx(struct mg_tcpip_if *ifp, enum mg_l2proto *proto,
 #define MG_LFS_FD_BASE 12000  // Starting file descriptor number
 #endif
 
+#ifndef MG_LFS_FLASH
+#define MG_LFS_FLASH mg_flash  // Flash used by the FS, struct mg_flash *
+#endif
+
 #if LFS_USE_RAM && !defined(MG_LFS_BLOCK_SIZE)
 #define MG_LFS_BLOCK_SIZE 8192
 #endif
@@ -7703,25 +7189,27 @@ static struct lfs_config s_cfg = {
     .lookahead_size = MG_LFS_BUF_SIZE / 8,
 };
 
-static bool flash_write_buf(void *addr, const void *buf, size_t len) {
-#if LFS_USE_RAM
-  memmove(addr, buf, len);
-  return true;
-#else
-  return mg_flash != NULL && mg_flash->write_fn(addr, buf, len);
-#endif
-}
-
 static int lfs_driver_read(const struct lfs_config *cfg, lfs_block_t block,
                            lfs_off_t off, void *buf, lfs_size_t len) {
-  memmove(buf, &s_fs[block * cfg->block_size + off], len);
+  uint8_t *src = &s_fs[block * cfg->block_size + off];
+#if LFS_USE_RAM
+  memmove(buf, src, len);
+#else
+  struct mg_flash *f = MG_LFS_FLASH;  // Variable: &x != NULL is a warning
+  if (f == NULL || !f->read_fn(src, buf, len)) return LFS_ERR_IO;
+#endif
   return 0;
 }
 
 static int lfs_driver_prog(const struct lfs_config *cfg, lfs_block_t block,
                            lfs_off_t off, const void *buf, lfs_size_t len) {
   uint8_t *dst = &s_fs[block * cfg->block_size + off];
-  if (!flash_write_buf(dst, buf, len)) return LFS_ERR_IO;
+#if LFS_USE_RAM
+  memmove(dst, buf, len);
+#else
+  struct mg_flash *f = MG_LFS_FLASH;
+  if (f == NULL || !f->write_fn(dst, buf, len)) return LFS_ERR_IO;
+#endif
   return 0;
 }
 
@@ -7747,24 +7235,24 @@ bool mg_lfs_init(size_t size) {
     if (s_ram_fs == NULL) s_ram_fs = (uint8_t *) mg_calloc(1, size);
     s_fs = s_ram_fs;
 #else
-    {
-      // Some flash attributes may be initialised on ota_begin
-      int lev = mg_log_level;
-      mg_log_level = MG_LL_NONE;
-      mg_ota_begin(1);
-      mg_ota_end();
-      mg_log_set(lev);
-    }
-    if (mg_flash == NULL || mg_flash->secsz == 0 || mg_flash->size < size) {
-      MG_ERROR(("mg_flash %p secsz %zu flash_size %zu < size %zu", mg_flash, mg_flash->secsz, mg_flash->size, size));
-    } else if (mg_flash->write_fn == NULL) {
-      MG_ERROR(("flash write_fn == NULL"));
+    struct mg_flash *f = MG_LFS_FLASH;
+    if (f == NULL) {
+      MG_ERROR(("no flash"));
+    } else if (f->init_fn != NULL && !f->init_fn(f)) {
+      MG_ERROR(("flash init failed"));
+    } else if (f->secsz == 0 || f->size < size) {
+      MG_ERROR(("secsz %zu flash_size %zu < size %zu", f->secsz, f->size,
+                size));
+    } else if (f->read_fn == NULL || f->write_fn == NULL) {
+      MG_ERROR(("flash read_fn or write_fn == NULL"));
     } else {
-      s_cfg.block_size = mg_flash->secsz;
-      s_fs = (uint8_t *) mg_flash->start + mg_flash->size - size;
+      s_cfg.block_size = f->secsz;
+      s_fs = (uint8_t *) f->start + f->size - size;
     }
 #endif
-    if (s_fs == NULL || s_cfg.block_size == 0 || size % s_cfg.block_size != 0) {
+    // s_fs can be NULL for a flash that starts at 0, e.g. an SPI flash
+    if ((LFS_USE_RAM && s_fs == NULL) || s_cfg.block_size == 0 ||
+        size % s_cfg.block_size != 0) {
       MG_ERROR(("s_fs %p blk_size %zu size %zu", s_fs, s_cfg.block_size));
     } else {
       s_cfg.block_count = (lfs_size_t) (size / s_cfg.block_size);
@@ -8262,9 +7750,8 @@ static const char *mg_mdash_ca_pem =
     "emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n"
     "-----END CERTIFICATE-----\n";
 
-static struct mg_connection *mg_mdash_conn = NULL;
+struct mg_connection *mg_mdash_conn = NULL;
 // static struct mg_str mg_mdash_key;
-// static void mg_connection *mg_mdash_conn = NULL;
 
 static void mg_mdash_fn(struct mg_connection *c, int ev, void *ev_data) {
   if (ev == MG_EV_CONNECT) {
@@ -8432,6 +7919,7 @@ void mg_mdash_free(struct mg_mgr *mgr) {
 }
 
 #else
+struct mg_connection *mg_mdash_conn = NULL;
 void mg_mdash_init(struct mg_mgr *mgr) {
   (void) mgr;
 }
@@ -9121,9 +8609,8 @@ int mg_mqtt_parse(const uint8_t *buf, size_t len, uint8_t version,
       m->ack = p[1];
       p += 2;
       if (version == 5) {
-        if (p >= end) return MQTT_MALFORMED;
         len_len = (uint32_t) decode_varint(p, (size_t) (end - p), &tmp);
-        if (!len_len) return MQTT_MALFORMED;
+        if (len_len == 0) return MQTT_MALFORMED;
         m->props_size = (size_t) tmp;
         m->props_start = (size_t) (p + len_len - buf);
         p += len_len + m->props_size;
@@ -9154,9 +8641,9 @@ int mg_mqtt_parse(const uint8_t *buf, size_t len, uint8_t version,
         p += 2;
       }
       if (p > end) return MQTT_MALFORMED;
-      if (version == 5 && p + 2 < end) {
+      if (version == 5) {
         len_len = (uint32_t) decode_varint(p, (size_t) (end - p), &tmp);
-        if (!len_len) return MQTT_MALFORMED;
+        if (len_len == 0) return MQTT_MALFORMED;
         m->props_size = (size_t) tmp;
         m->props_start = (size_t) (p + len_len - buf);
         p += len_len + m->props_size;
@@ -9489,6 +8976,7 @@ void mg_close_conn(struct mg_connection *c) {
   LIST_DELETE(struct mg_connection, &c->mgr->conns, c);
   if (c == c->mgr->dns4.c) c->mgr->dns4.c = NULL;
   if (c == c->mgr->dns6.c) c->mgr->dns6.c = NULL;
+  if (c == c->mgr->mdns) c->mgr->mdns = NULL;
   // Order of operations is important. `MG_EV_CLOSE` event must be fired
   // before we deallocate received data, see #1331
   mg_call(c, MG_EV_CLOSE, NULL);
@@ -9629,7 +9117,8 @@ void mg_mgr_init(struct mg_mgr *mgr) {
   { WSADATA data; WSAStartup(MAKEWORD(2, 2), &data); }
   // clang-format on
 #elif MG_ENABLE_FREERTOS_TCP
-  mgr->ss = FreeRTOS_CreateSocketSet();
+  if ((mgr->ss = FreeRTOS_CreateSocketSet()) == NULL)  // MUST SUCCEED
+    MG_ERROR(("FreeRTOS SocketSet OOM"));  // size your FreeRTOS heap as needed
 #elif MG_ARCH == MG_ARCH_UNIX
   // Ignore SIGPIPE signal, so if client cancels the request, it
   // won't kill the whole process.
@@ -9673,6 +9162,11 @@ void mg_multicast_restore(struct mg_connection *c, uint8_t *from) {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/net_builtin.c"
 #endif
+
+
+
+
+
 
 
 
@@ -9900,7 +9394,7 @@ struct pkt {
 // L2 API
 void mg_l2_init(struct mg_tcpip_if *ifp);
 uint8_t *mg_l2_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
-                      uint8_t *src, uint8_t *dst, uint8_t *frame);
+                      uint8_t *src, uint8_t *dst, uint8_t *frame, uint8_t dscp);
 size_t mg_l2_trailer(struct mg_tcpip_if *ifp, size_t len, uint8_t *cur);
 bool mg_l2_rx(struct mg_tcpip_if *ifp, enum mg_l2proto *proto,
               struct mg_str *pay, struct mg_str *raw);
@@ -9916,13 +9410,15 @@ uint8_t mg_l2_ip6put(enum mg_l2type type, uint8_t *addr, uint8_t *opts);
 #endif
 bool mg_l2_poll(struct mg_tcpip_if *ifp, bool expired_1000ms);
 
-static void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data) {
+void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data) {
 #if 0 && MG_ENABLE_PROFILE
   const char *names[] = {"TCPIP_EV_STATE_CHANGE",  "TCPIP_EV_DHCP_DNS",
                          "TCPIP_EV_DHCP_SNTP",     "TCPIP_EV_ARP",
                          "TCPIP_EV_TIMER_1S",      "TCPIP_EV_WIFI_SCAN_RESULT",
                          "TCPIP_EV_WIFI_SCAN_END", "TCPIP_EV_WIFI_CONNECT_ERR",
                          "TCPIP_EV_DRIVER",        "TCPIP_EV_STATE6_CHANGE",
+                         "TCPIP_EV_PHY_RX",        "TCPIP_EV_PHY_TX",
+                         "TCPIP_EV_PHY_INIT",
                          "TCPIP_EV_USER"};
   if (ev != MG_TCPIP_EV_TIMER_1S && ev < (int) (sizeof(names) / sizeof(names[0]))) {
     MG_PROF_ADD(ifp, names[ev]); // TODO(): call MG_PROF_DUMP() MG_PROF_FREE()
@@ -10051,6 +9547,7 @@ static const struct mg_addr ip6_allnodes = {
 static const uint8_t locpx[8] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0};
 
 #define MG_IP6MATCH(a, b) (a[0] == b[0] && a[1] == b[1])
+#define MG_IP6UNSPEC(a) (a[0] == 0 && a[1] == 0)
 #endif
 
 static void settmout(struct mg_connection *c, uint8_t type) {
@@ -10073,12 +9570,12 @@ static size_t driver_output(struct mg_tcpip_if *ifp, size_t len) {
   return n;
 }
 
-// RFC826, ARP assumes Ethernet MAC addresses
+// RFC-826, ARP assumes Ethernet MAC addresses
 void mg_tcpip_arp_request(struct mg_tcpip_if *ifp, uint32_t ip, uint8_t *mac) {
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   struct arp *arp = (struct arp *) mg_l2_header(
       ifp, MG_TCPIP_L2PROTO_ARP, ifp->mac,
-      mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_BCAST, NULL), l2p);
+      mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_BCAST, NULL), l2p, 0);
   memset(arp, 0, sizeof(*arp));
   arp->fmt = mg_htons(1), arp->pro = mg_htons(0x800), arp->hlen = 6,
   arp->plen = 4;
@@ -10125,7 +9622,7 @@ static struct ip *tx_ip(struct mg_tcpip_if *ifp, uint8_t *l2_dst, uint8_t proto,
   // ifp->tx.buf is 8-bit aligned, keep other headers as pointers, see pkt
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   struct ip *ip = (struct ip *) mg_l2_header(ifp, MG_TCPIP_L2PROTO_IPV4,
-                                             ifp->mac, l2_dst, l2p);
+                                             ifp->mac, l2_dst, l2p, dscp);
   memset(ip, 0, sizeof(*ip));
   ip->ver = 0x45;  // Version 4, header length 5 words
   ip->tos = (uint8_t) (dscp << 2);
@@ -10214,7 +9711,7 @@ static void tx_dhcp(struct mg_tcpip_if *ifp, uint8_t *l2_dst, uint32_t ip_src,
           sizeof(dhcp));
 }
 
-// RFC-2131 #4.3.6, #4.4.1; RFC-2132 #9.8
+// RFC-2131 4.3.6, 4.4.1; RFC-2132 9.8
 static void tx_dhcp_request_sel(struct mg_tcpip_if *ifp, uint32_t ip_req,
                                 uint32_t ip_srv) {
   uint8_t extra = (uint8_t) ((ifp->enable_req_dns ? 1 : 0) +
@@ -10241,7 +9738,7 @@ static void tx_dhcp_request_sel(struct mg_tcpip_if *ifp, uint32_t ip_req,
   MG_DEBUG(("DHCP req sent"));
 }
 
-// RFC-2131 #4.3.6, #4.4.5 (renewing: unicast, rebinding: bcast)
+// RFC-2131 4.3.6, 4.4.5 (renewing: unicast, rebinding: bcast)
 static void tx_dhcp_request_re(struct mg_tcpip_if *ifp, uint8_t *l2_dst,
                                uint32_t ip_src, uint32_t ip_dst) {
   uint8_t opts[] = {
@@ -10275,8 +9772,16 @@ static struct mg_connection *getpeer(struct mg_mgr *mgr, struct pkt *pkt,
     }
 #endif
     if (c->is_udp && pkt->udp && c->loc.port == pkt->udp->dport &&
-        !(c->loc.is_ip6 ^ (pkt->ip6 != NULL)))  // IP or IPv6 to same dest
+        !(c->loc.is_ip6 ^ (pkt->ip6 != NULL))) {  // IP or IPv6 to same dest
+      if (c != mgr->dns4.c && c != mgr->dns6.c) break;  // DNS ? No
+      if (c->rem.port != pkt->udp->sport) continue;  // Yes, verify src/port
+#if MG_ENABLE_IPV6
+      if (c->loc.is_ip6 && MG_IP6MATCH(c->rem.addr.ip6, pkt->ip6->src)) break;
+      if (c->loc.is_ip6) continue;  // Discard
+#endif
+      if (c->rem.addr.ip4 != pkt->ip->src) continue;  // Discard
       break;
+    }
     if (!c->is_udp && pkt->tcp && c->loc.port == pkt->tcp->dport &&
         ((lsn && c->is_listening && !(c->loc.is_ip6 ^ (pkt->ip6 != NULL))) ||
          (!lsn && !c->is_listening && c->rem.port == pkt->tcp->sport &&
@@ -10295,14 +9800,15 @@ static void l2addr_resolved(struct mg_connection *c);
 static uint8_t *get_return_l2addr(struct mg_tcpip_if *ifp, struct mg_addr *rem,
                                   bool is_udp, struct pkt *pkt);
 
-// RFC826, ARP assumes Ethernet MAC addresses
+// RFC-826, ARP assumes Ethernet MAC addresses
 static void rx_arp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   if (pkt->arp->op == mg_htons(1) && pkt->arp->tpa == ifp->ip) {
     // ARP request. Make a response, then send
     // MG_VERBOSE(("ARP req from %M", mg_print_ip4, &pkt->arp->spa));
     uint8_t *l2p = (uint8_t *) ifp->tx.buf;
-    struct arp *arp = (struct arp *) mg_l2_header(
-        ifp, MG_TCPIP_L2PROTO_ARP, ifp->mac, mg_l2_getaddr(ifp, pkt->l2), l2p);
+    struct arp *arp =
+        (struct arp *) mg_l2_header(ifp, MG_TCPIP_L2PROTO_ARP, ifp->mac,
+                                    mg_l2_getaddr(ifp, pkt->l2), l2p, 0);
     *arp = *pkt->arp;
     arp->op = mg_htons(2);
     memcpy(arp->tha, pkt->arp->sha, sizeof(pkt->arp->tha));
@@ -10500,7 +10006,7 @@ static struct ip6 *tx_ip6(struct mg_tcpip_if *ifp, uint8_t *l2_dst,
   // ifp->tx.buf is 8-bit aligned, keep other headers as pointers, see pkt
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   struct ip6 *ip6 = (struct ip6 *) mg_l2_header(ifp, MG_TCPIP_L2PROTO_IPV6,
-                                                ifp->mac, l2_dst, l2p);
+                                                ifp->mac, l2_dst, l2p, dscp);
   memset(ip6, 0, sizeof(*ip6));
   ip6->ver = (uint8_t) (0x60 | (dscp >> 2));  // Version 6, traffic class
   ip6->label[0] = (uint8_t) (dscp << 6);
@@ -10605,9 +10111,9 @@ static void rx_ndp_ns(struct mg_tcpip_if *ifp, struct pkt *pkt) {
 // - use solicited node multicast to resolve a l2 address (l2_addr = NULL)
 // - use unicast to verify presence (l2_addr = neighbor l2 address)
 static void tx_ndp_ns(struct mg_tcpip_if *ifp, uint64_t *ip_dst,
-                      uint8_t *l2_addr) {
+                      uint8_t *l2_addr, bool ll) {
+  uint64_t *ip_src = ll ? ifp->ip6ll : ifp->ip6;
   uint8_t payload[4 + 16 + 16];  // NOTE(): 16 --> optional len upto 2 hw addr
-  uint64_t ip_unspec[2] = {0, 0};
   size_t payload_len = 20;
   bool mcast = (l2_addr == NULL);
   uint64_t ip_mcast[2] = {0, 0};
@@ -10627,14 +10133,12 @@ static void tx_ndp_ns(struct mg_tcpip_if *ifp, uint64_t *ip_dst,
     l2 = mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_MCAST6, &ipd);
   }
   payload_len = 20;
-  // TODO(robertc2000): using only link-local IP addr for now
-  // We might consider to add an option to use either link-local or global IP
-  if (!MG_IP6MATCH(ifp->ip6ll, ip_unspec)) {
+  if (!MG_IP6UNSPEC(ip_src)) {
     payload[20] = 1;  // 4.6.1, source hwaddr; option length in 8-byte units
     payload[21] = mg_l2_ip6put(ifp->l2type, ifp->mac, payload + 22);
     payload_len += 8 * payload[21];
   }
-  tx_icmp6(ifp, l2, ifp->ip6ll, mcast ? ip_mcast : ip_dst, 135, 0, payload,
+  tx_icmp6(ifp, l2, ip_src, mcast ? ip_mcast : ip_dst, 135, 0, payload,
            payload_len);
 }
 
@@ -10642,11 +10146,10 @@ static void tx_ndp_ns(struct mg_tcpip_if *ifp, uint64_t *ip_dst,
 static void tx_ndp_rs(struct mg_tcpip_if *ifp) {
   uint8_t payload[4 + 16];  // reserved + optional len upto 2 hw addr NOTE()
   size_t payload_len = 4;
-  uint64_t ip_unspec[2] = {0, 0};
 
   memset(payload, 0, sizeof(payload));
 
-  if (!MG_IP6MATCH(ifp->ip6ll, ip_unspec)) {
+  if (!MG_IP6UNSPEC(ifp->ip6ll)) {
     payload[4] = 1;  // 4.6.1, source hwaddr; option length in 8-byte units
     payload[5] = mg_l2_ip6put(ifp->l2type, ifp->mac, payload + 6);
     payload_len += 8 * payload[5];
@@ -10701,13 +10204,13 @@ static void rx_ndp_ra(struct mg_tcpip_if *ifp, struct pkt *pkt) {
 
   if (pkt->pay.len < sizeof(*ra)) return;
   if (ifp->state6 == MG_TCPIP_STATE_UP) {
-    MG_DEBUG(("Received NDP RA"));  // fill gw6 address if RFC 4861 6.1.2
+    MG_DEBUG(("Received NDP RA"));  // fill gw6 address if RFC-4861 6.1.2
     if (memcmp(pkt->ip6->src, locpx, 8) != 0 || pkt->ip6->hops != 255) return;
     // parse options
     while (opt_left >= 2) {
       uint8_t type = opts[0], len = opts[1];
       size_t length = (size_t) len * 8;
-      if (length == 0 || length > opt_left) return;  // RFC 4861 6.1.2
+      if (length == 0 || length > opt_left) return;  // RFC-4861 6.1.2
       if (type == 1 && length >= 8) {
         // Received router's L2 address
         if (!mg_l2_ip6get(ifp->l2type, l2, opts + 2, len)) break;
@@ -10788,7 +10291,7 @@ static void rx_icmp6(struct mg_tcpip_if *ifp, struct pkt *pkt) {
       }
     } break;
     case 134:  // Router Advertisement
-      if (pkt->icmp6->code == 0) rx_ndp_ra(ifp, pkt); // RFC 4861 6.1.2
+      if (pkt->icmp6->code == 0) rx_ndp_ra(ifp, pkt); // RFC-4861 6.1.2
       break;
     case 135:  // Neighbor Solicitation
       rx_ndp_ns(ifp, pkt);
@@ -10815,7 +10318,7 @@ static void onstate6change(struct mg_tcpip_if *ifp) {
                             (struct mg_addr *) &ip6_allnodes),
                 ifp->ip6ll, (uint64_t *) ip6_allnodes.addr.ip6, false,
                 ifp->mac);
-      if (ifp->ip6[0] != 0 && ifp->ip6[1] != 0)
+      if (!MG_IP6UNSPEC(ifp->ip6))
         tx_ndp_na(ifp,  // RFC-9131 4.1
                   mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_MCAST6,
                               (struct mg_addr *) &ip6_allrouters),
@@ -10830,9 +10333,9 @@ static void onstate6change(struct mg_tcpip_if *ifp) {
       ifp->is_ip6_changed = false;
     }
   } else if (ifp->state6 == MG_TCPIP_STATE_IP) {
-    if ((ifp->gw6[0] != 0 || ifp->gw6[1] != 0) &&
+    if (!MG_IP6UNSPEC(ifp->gw6) &&
         (ifp->l2type != MG_TCPIP_L2_PPP && ifp->l2type != MG_TCPIP_L2_PPPoE))
-      tx_ndp_ns(ifp, ifp->gw6, NULL);  // unsolicited GW hwaddr resolution
+      tx_ndp_ns(ifp, ifp->gw6, NULL, true);  // unsolicited GW hwaddr resolution
   } else if (ifp->state6 == MG_TCPIP_STATE_UP) {
     MG_INFO(("IP: %M", mg_print_ip6, &ifp->ip6ll));
   }
@@ -10902,26 +10405,38 @@ static void proto_error(struct mg_connection *c, bool r, const char *f, ...) {
 static bool rx_udp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   struct mg_connection *c = getpeer(ifp->mgr, pkt, true);
   struct connstate *s;
+  struct mg_addr rem;
   uint8_t *l2addr;
   if (c == NULL) return false;  // No UDP listener on this port
+  // BSD socket has an unread datagram: drop this one to keep boundaries
+  if (c->is_bsd && c->recv.len > 0) return true;
+  if (c->is_bsd && !c->is_client && c->send.len > 0) return true;
   s = (struct connstate *) (c + 1);
-  c->rem.port = pkt->udp->sport;
 #if MG_ENABLE_IPV6
   if (c->loc.is_ip6) {  // matching of v4/v6 to dest is done bt getpeer()
     if (!udp6csum_ok(pkt->ip6, pkt->udp)) return false;
-    c->rem.addr.ip6[0] = pkt->ip6->src[0],
-    c->rem.addr.ip6[1] = pkt->ip6->src[1], c->rem.is_ip6 = true;
+    if (c->is_bsd && c->is_client &&
+        (c->rem.port != pkt->udp->sport ||
+         !MG_IP6MATCH(c->rem.addr.ip6, pkt->ip6->src)))
+      return true;
+    rem.addr.ip6[0] = pkt->ip6->src[0],
+    rem.addr.ip6[1] = pkt->ip6->src[1], rem.is_ip6 = true;
   } else
 #endif
   {
     if (!udpcsum_ok(pkt->ip, pkt->udp)) return false;
-    c->rem.addr.ip4 = pkt->ip->src;
+    if (c->is_bsd && c->is_client &&
+        (c->rem.port != pkt->udp->sport || c->rem.addr.ip4 != pkt->ip->src))
+      return true;
+    rem.addr.ip4 = pkt->ip->src, rem.is_ip6 = false;
   }
-  if ((l2addr = get_return_l2addr(ifp, &c->rem, true, pkt)) == NULL)
+  rem.port = pkt->udp->sport;
+  c->rem = rem;
+  if ((l2addr = get_return_l2addr(ifp, &rem, true, pkt)) == NULL)
     return false;  // safety net for lousy networks
   memcpy(s->mac, l2addr, sizeof(s->mac));
   if (c->recv.len >= MG_MAX_RECV_SIZE) {
-    proto_error(c, false, "max_recv_buf_size reached");
+    proto_error(c, false, "MG_MAX_RECV_SIZE");
   } else if (c->recv.size - c->recv.len < pkt->pay.len &&
              !mg_iobuf_resize(&c->recv, c->recv.len + pkt->pay.len)) {
     proto_error(c, false, "oom");
@@ -11033,13 +10548,14 @@ static struct mg_connection *accept_conn(struct mg_connection *lsn,
                                          struct pkt *pkt, uint16_t mss) {
   struct connstate *s;
   uint8_t *l2addr;
+  struct mg_tcpip_if *ifp = lsn->mgr->ifp;
   struct mg_connection *c = mg_alloc_conn(lsn->mgr);
   if (c == NULL) {
     MG_ERROR(("OOM"));
     return NULL;
   }
   s = (struct connstate *) (c + 1);
-  s->retransmit = lsn->mgr->ifp->enable_tcp_retransmit;
+  s->retransmit = ifp->enable_tcp_retransmit;
   s->txq.align = MG_TCPIP_TXQ_ALIGN;
   s->dmss = mss;  // from options in client SYN
   s->seq = mg_ntohl(pkt->tcp->ack), s->ack = mg_ntohl(pkt->tcp->seq);
@@ -11048,19 +10564,21 @@ static struct mg_connection *accept_conn(struct mg_connection *lsn,
   if (lsn->loc.is_ip6) {
     c->rem.addr.ip6[0] = pkt->ip6->src[0],
     c->rem.addr.ip6[1] = pkt->ip6->src[1], c->rem.is_ip6 = true;
-    c->loc.addr.ip6[0] = c->mgr->ifp->ip6[0],
-    c->loc.addr.ip6[1] = c->mgr->ifp->ip6[1], c->loc.is_ip6 = true;
-    // TODO(): compare lsn to link-local, or rem as link-local: use ll instead
+    if (pkt->ip6->dst[0] == ifp->ip6ll[0]) {  // link-local prefix
+      c->loc.addr.ip6[0] = ifp->ip6ll[0], c->loc.addr.ip6[1] = ifp->ip6ll[1];
+    } else {
+      c->loc.addr.ip6[0] = ifp->ip6[0], c->loc.addr.ip6[1] = ifp->ip6[1];
+    }
+    c->loc.is_ip6 = true;
   } else
 #endif
   {
     c->rem.addr.ip4 = pkt->ip->src;
-    c->loc.addr.ip4 = c->mgr->ifp->ip;
+    c->loc.addr.ip4 = ifp->ip;
   }
   c->rem.port = pkt->tcp->sport;
   c->loc.port = lsn->loc.port;
-  if ((l2addr = get_return_l2addr(lsn->mgr->ifp, &c->rem, false, pkt)) ==
-      NULL) {
+  if ((l2addr = get_return_l2addr(ifp, &c->rem, false, pkt)) == NULL) {
     mg_free(c);   // safety net for lousy networks, not actually needed
     return NULL;  // as path has already been checked at SYN (sending SYN+ACK)
   }
@@ -11118,10 +10636,14 @@ static bool udp_send(struct mg_connection *c, const void *buf, size_t len) {
   struct mg_addr ips;
   memset(&ips, 0, sizeof(ips));
 #if MG_ENABLE_IPV6
-  if (c->loc.is_ip6) {
-    ips.addr.ip6[0] = ifp->ip6[0], ips.addr.ip6[1] = ifp->ip6[1],
+  if (c->loc.is_ip6) {  // At [::] infer link-local from peer
+    if (MG_IP6UNSPEC(c->loc.addr.ip6) ? c->rem.addr.ip6[0] == ifp->ip6ll[0]
+                                      : c->loc.addr.ip6[0] == ifp->ip6ll[0]) {
+      ips.addr.ip6[0] = ifp->ip6ll[0], ips.addr.ip6[1] = ifp->ip6ll[1];
+    } else {
+      ips.addr.ip6[0] = ifp->ip6[0], ips.addr.ip6[1] = ifp->ip6[1];
+    }
     ips.is_ip6 = true;
-    // TODO(): detect link-local (c->rem) and use it
   } else
 #endif
   {
@@ -11194,10 +10716,11 @@ long mg_io_send(struct mg_connection *c, const void *buf, size_t len) {
 }
 
 static void handle_tls_recv(struct mg_connection *c) {
-  size_t avail = mg_tls_pending(c);  // will change after mg_tls_recv()
-  size_t min = avail > MG_MAX_RECV_SIZE ? MG_MAX_RECV_SIZE : avail;
+  size_t av = mg_tls_pending(c);  // avail data, changes after mg_tls_recv()
   struct mg_iobuf *io = &c->recv;  // allocated on first avail > 0
-  if (io->size - io->len < min && !mg_iobuf_resize(io, io->len + min)) {
+  if (io->len >= MG_MAX_RECV_SIZE || av > MG_MAX_RECV_SIZE - io->len) {
+    proto_error(c, true, "MG_MAX_RECV_SIZE");
+  } else if (io->size - io->len < av && !mg_iobuf_resize(io, io->len + av)) {
     proto_error(c, true, "oom");
   } else {
     // Decrypt data directly into c->recv. If io->buf = NULL or
@@ -11328,7 +10851,10 @@ static void read_conn(struct mg_connection *c, struct pkt *pkt) {
       s->twclosure = true;
   }
   if (pkt->pay.len == 0) return;
-  if (!c->is_closing && io->size - io->len < pkt->pay.len &&
+  if (io->len >= MG_MAX_RECV_SIZE) {
+    proto_error(c, true, "MG_MAX_RECV_SIZE");
+    return;  // drop it
+  } else if (!c->is_closing && io->size - io->len < pkt->pay.len &&
       !mg_iobuf_resize(io, io->len + pkt->pay.len)) {
     proto_error(c, true, "oom");
     return;  // drop it
@@ -11469,8 +10995,9 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
     mg_call(c, MG_EV_CONNECT, NULL);  // Let user know
     if (c->is_tls_hs) mg_tls_handshake(c);
     if (!c->is_tls_hs) c->is_tls = 0;  // user did not call mg_tls_init()
-  } else if (c != NULL && c->is_connecting && pkt->tcp->flags != TH_ACK) {
-    proto_error(c, false, "connection refused");
+  } else if (c != NULL && c->is_connecting) {
+    if (pkt->tcp->flags == (TH_RST | TH_ACK))  // ignore everything else
+      proto_error(c, false, "connection refused");
   } else if (c != NULL && pkt->tcp->flags & TH_RST) {
     uint32_t seqno = mg_ntohl(pkt->tcp->seq);
     if (seqno >= s->ack && seqno < (s->ack + MG_TCPIP_WIN))  // RFC-9293 3.5.3
@@ -11538,6 +11065,15 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
     }  // else  silently discard
 }
 
+static void rx_tcp_frag(struct mg_tcpip_if *ifp, struct pkt *pkt) {
+  struct mg_connection *c = getpeer(ifp->mgr, pkt, false);
+  struct connstate *s;
+  if (c == NULL || c->is_connecting) return;
+  s = (struct connstate *) (c + 1);
+  if (mg_ntohl(pkt->tcp->seq) == s->ack)
+    proto_error(c, false, "Received fragmented datagram");
+}
+
 static void rx_ip(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   uint8_t ihl;
   uint16_t frag, len;
@@ -11554,15 +11090,11 @@ static void rx_ip(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   if (!ipcsum_ok(pkt->ip)) return;
   frag = mg_ntohs(pkt->ip->frag);
   if (frag & IP_FRAG_OFFSET_MSK) {  // Non-first fragment: ignore
-  } else if (frag & IP_MORE_FRAGS_MSK) {  // First fragment: find and close
-    if (pkt->ip->proto == 17 && pkt->pay.len >= sizeof(*pkt->udp))
-      pkt->udp = (struct udp *) pkt->pay.buf;
-    if (pkt->ip->proto == 6 && pkt->pay.len >= sizeof(*pkt->tcp))
+  } else if (frag & IP_MORE_FRAGS_MSK) {  // First fragment:
+    if (pkt->ip->proto == 6 && pkt->pay.len >= sizeof(*pkt->tcp)) {  // TCP:
       pkt->tcp = (struct tcp *) pkt->pay.buf;
-    if (pkt->udp || pkt->tcp) {
-      struct mg_connection *c = getpeer(ifp->mgr, pkt, false);
-      if (c) proto_error(c, false, "Received fragmented packet");
-    }  // else ignore                                      // else ignore
+      rx_tcp_frag(ifp, pkt);  // find peer and close if TCP is valid
+    } // else ignore
   } else if (pkt->ip->proto == 1) {
     pkt->icmp = (struct icmp *) (pkt->pay.buf);
     if (pkt->pay.len < sizeof(*pkt->icmp)) return;
@@ -11580,12 +11112,12 @@ static void rx_ip(struct mg_tcpip_if *ifp, struct pkt *pkt) {
                 mg_ntohs(pkt->udp->sport), mg_print_ip4, &pkt->ip->dst,
                 mg_ntohs(pkt->udp->dport), (int) pkt->pay.len));
     if (ifp->enable_dhcp_client && pkt->udp->dport == mg_htons(68) &&
-        len >= offsetof(struct dhcp, options)) {
+        pkt->pay.len >= offsetof(struct dhcp, options)) {
       pkt->dhcp = (struct dhcp *) (pkt->udp + 1);
       mkpay(pkt, &pkt->dhcp->options);
       rx_dhcp_client(ifp, pkt);
     } else if (ifp->enable_dhcp_server && pkt->udp->dport == mg_htons(67) &&
-               len >= offsetof(struct dhcp, options)) {
+               pkt->pay.len >= offsetof(struct dhcp, options)) {
       pkt->dhcp = (struct dhcp *) (pkt->udp + 1);
       mkpay(pkt, &pkt->dhcp->options);
       rx_dhcp_server(ifp, pkt);
@@ -11642,13 +11174,9 @@ static void rx_ip6(struct mg_tcpip_if *ifp, struct pkt *pkt) {
         if ((uint32_t) len + 8 > plen) return;    // Truncated (frag hdr = 8)
         if ((nhdr[2] | (nhdr[3] & 0xf8)) == 0) {  // First fragment
           size_t tlen = (size_t)(plen - len - 8);
-          if (nhdr[0] == 17 && tlen >= sizeof(*pkt->udp))
-            pkt->udp = (struct udp *) (nhdr + 8);
-          if (nhdr[0] == 6 && tlen >= sizeof(*pkt->tcp))
+          if (nhdr[0] == 6 && tlen >= sizeof(*pkt->tcp)) {  // TCP:
             pkt->tcp = (struct tcp *) (nhdr + 8);
-          if (pkt->udp || pkt->tcp) {
-            struct mg_connection *c = getpeer(ifp->mgr, pkt, false);
-            if (c) proto_error(c, false, "Received fragmented packet");
+            rx_tcp_frag(ifp, pkt);  // find peer and close if TCP is valid
           }  // else ignore
         }  // else ignore
         return;
@@ -11790,14 +11318,14 @@ static void mg_ip6_link(struct mg_tcpip_if *ifp, bool drv_up, bool l2_up) {
   bool cur_drv = (ifp->state6 != MG_TCPIP_STATE_DOWN);
   bool cur_l2 = (ifp->state6 >= MG_TCPIP_STATE_UP);
   if (drv_up != cur_drv || l2_up != cur_l2) {  // link/L2 state has changed
-    if (ifp->l2type == MG_TCPIP_L2_ETH && l2_up && ifp->ip6ll[0] == 0 &&
-        ifp->ip6ll[1] == 0) {  // gen ll address
+    if (ifp->l2type == MG_TCPIP_L2_ETH && l2_up &&
+        MG_IP6UNSPEC(ifp->ip6ll)) {  // gen ll address
       mg_l2_genip6(ifp->l2type, ifp->ip6ll, 64, ifp->mac);
       memcpy(ifp->ip6ll, locpx, 8);  // RFC-4291 2.5.6; RFC-2464 5
     }  // just got our link local address if we didn't have one.
     // If static configuration is used, global addresses,
     // prefix length, and gw are already filled at this point.
-    if (ifp->ip6[0] == 0 && ifp->ip6[1] == 0) ifp->enable_slaac = true;
+    if (MG_IP6UNSPEC(ifp->ip6)) ifp->enable_slaac = true;
     if (!l2_up && ifp->enable_slaac) ifp->ip6[0] = ifp->ip6[1] = 0;
     ifp->state6 = !drv_up  ? MG_TCPIP_STATE_DOWN
                   : !l2_up ? MG_TCPIP_STATE_LINK_UP
@@ -11858,8 +11386,8 @@ static void mg_tcpip_poll(struct mg_tcpip_if *ifp, uint64_t now) {
     onstate6change(ifp);
   }
   if (expired_1000ms && ifp->state6 == MG_TCPIP_STATE_READY && !ifp->gw6_ready &&
-      (ifp->gw6[0] != 0 || ifp->gw6[1] != 0))
-    tx_ndp_ns(ifp, ifp->gw6, NULL);  // retry GW hwaddr resolution
+      !MG_IP6UNSPEC(ifp->gw6))
+    tx_ndp_ns(ifp, ifp->gw6, NULL, true);  // retry GW hwaddr resolution
 #endif
 
   {  // poll driver and let L2 do its work, if any
@@ -12032,20 +11560,24 @@ void mg_connect_resolved(struct mg_connection *c) {
   s->retransmit = ifp->enable_tcp_retransmit;
   s->txq.align = MG_TCPIP_TXQ_ALIGN;
   c->is_resolving = 0;
-  if (ifp->eport < MG_EPHEMERAL_PORT_BASE) ifp->eport = MG_EPHEMERAL_PORT_BASE;
-  c->loc.port = mg_htons(ifp->eport++);
+  if (c->loc.port == 0) {
+    if (ifp->eport < MG_EPHEMERAL_PORT_BASE)
+      ifp->eport = MG_EPHEMERAL_PORT_BASE;
+    c->loc.port = mg_htons(ifp->eport++);
+  }  // otherwise retain an existing bound port
 #if MG_ENABLE_IPV6
   if (c->rem.is_ip6) {
-    if (c->rem.addr.ip6[0] == ifp->ip6ll[0]) {  // same local LAN, use ll
+    bool any = MG_IP6UNSPEC(c->loc.addr.ip6);
+    if (any && c->rem.addr.ip6[0] == ifp->ip6ll[0]) {  // same local LAN, use ll
       c->loc.addr.ip6[0] = ifp->ip6ll[0], c->loc.addr.ip6[1] = ifp->ip6ll[1];
-    } else {  // use global address
+    } else if (any) {  // Use global address
       c->loc.addr.ip6[0] = ifp->ip6[0], c->loc.addr.ip6[1] = ifp->ip6[1];
-    }
+    }  // otherwise retain an existing bound address
     c->loc.is_ip6 = true;
   } else
 #endif
   {
-    c->loc.addr.ip4 = ifp->ip;
+    if (c->loc.addr.ip4 == 0) c->loc.addr.ip4 = ifp->ip;
   }
   MG_DEBUG(("%lu %M -> %M", c->id, mg_print_ip_port, &c->loc, mg_print_ip_port,
             &c->rem));
@@ -12062,7 +11594,8 @@ void mg_connect_resolved(struct mg_connection *c) {
             && !MG_IP6MATCH(c->rem.addr.ip6, ifp->gw6))) {  // and not gw
       // If we're in the same LAN, fire a Neighbor Solicitation
       MG_DEBUG(("%lu NS lookup...", c->id));
-      tx_ndp_ns(ifp, c->rem.addr.ip6, NULL);  // RFC-4861 4.3, requesting
+      tx_ndp_ns(ifp, c->rem.addr.ip6, NULL,
+                c->loc.addr.ip6[0] == ifp->ip6ll[0]);  // RFC-4861 4.3, request
       settmout(c, MIP_TTYPE_ARP);
       c->is_arplooking = 1;
     } else if (ifp->gw6_ready) {
@@ -12076,7 +11609,7 @@ void mg_connect_resolved(struct mg_connection *c) {
     uint32_t rem_ip = c->rem.addr.ip4;
     if (ifp->ip && MG_IPISLOCAL(ifp, rem_ip) &&
         rem_ip != ifp->gw) {  // skip if gw (onstatechange -> ARP)
-      // If we're in the same LAN, fire an ARP lookup.
+      // We're in the same LAN, fire an ARP lookup.
       MG_DEBUG(("%lu ARP lookup...", c->id));
       mg_tcpip_arp_request(ifp, rem_ip, NULL);
       settmout(c, MIP_TTYPE_ARP);
@@ -12135,14 +11668,14 @@ void mg_mgr_poll(struct mg_mgr *mgr, int ms) {
                 c->is_connecting ? 'C' : 'c', c->is_tls_hs ? 'H' : 'h',
                 c->is_resolving ? 'R' : 'r', c->is_closing ? 'C' : 'c',
                 s->is_closing ? 'F' : 'f', mg_tls_pending(c), c->rtls.len));
-    if (!c->is_closing) {
-      // order is important, TLS conn close with > 1 record in buffer (below)
-      if (is_tls && (c->rtls.len > 0 || mg_tls_pending(c) > 0))
+    // order is important, TLS conn close with > 1 record in buffer (below)
+    if (is_tls && !s->is_closing && (c->rtls.len > 0 || mg_tls_pending(c) > 0))
       c->is_tls_hs ? mg_tls_handshake(c) : handle_tls_recv(c);
+    if (!c->is_closing) {
       if (can_write(c)) write_conn(c);
       if (is_tls && c->send.len == 0) flush = mg_tls_flush(c);
     }
-    if (flush == MG_IO_ERR) proto_error(c, false, "tx err"); // should RST but
+    if (flush == MG_IO_ERR) proto_error(c, false, "tx err");  // should RST but
     if (c->is_draining && c->send.len == 0 &&
         (c->is_udp ||
          (flush == 0 && s->txq.len == 0 && s->ttype != MIP_TTYPE_FIN)))
@@ -12201,7 +11734,7 @@ bool mg_send(struct mg_connection *c, const void *buf, size_t len) {
   return res;
 }
 
-uint8_t mcast_addr[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb};
+const uint8_t mcast_addr[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb};
 void mg_multicast_add(struct mg_connection *c, char *ip) {
   (void) ip;  // ip4/6_mcastmac(mcast_mac, &ip); ipv6 param
   // TODO(): actual IP -> MAC; check database, update
@@ -12264,6 +11797,16 @@ void mg_tcpip_mapip(struct mg_connection *c, struct mg_addr *ip) {
 
 
 
+
+#ifdef MG_OTA_PUBLIC_KEY
+
+
+#endif
+
+// In strict C mode, e.g. -std=c99, stdlib.h may not declare alloca()
+#if !defined(alloca) && defined(__GNUC__)
+#define alloca(size) __builtin_alloca(size)
+#endif
 
 #ifndef MG_OTA_MAX_URL_LEN
 #define MG_OTA_MAX_URL_LEN 256
@@ -12536,9 +12079,97 @@ void mg_ota_poll(struct mg_mgr *mgr) {
   }
 }
 
+static char *s_flash_addr;  // Current address to write to
+static size_t s_size;       // Firmware size to flash. In-progress indicator
+static uint32_t s_crc32;    // Firmware checksum
+
+bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash) {
+  bool ok = false;
+  if (s_size) {
+    MG_ERROR(("OTA already in progress. Call mg_ota_end()"));
+  } else {
+    size_t half = flash->size / 2;
+    s_crc32 = 0;
+    s_flash_addr = (char *) flash->start + half;
+    MG_DEBUG(("FW %lu bytes, max %lu", new_firmware_size, half));
+    if (new_firmware_size < half) {
+      ok = true;
+      s_size = new_firmware_size;
+      MG_INFO(("Starting OTA, firmware size %lu", s_size));
+    } else {
+      MG_ERROR(("Firmware %lu is too big to fit %lu", new_firmware_size, half - flash->align));
+    }
+  }
+  return ok;
+}
+
+bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash) {
+  bool ok = false;
+  if (s_size == 0) {
+    MG_ERROR(("OTA is not started, call mg_ota_begin()"));
+  } else if (s_flash_addr + MG_ROUND_UP(len, flash->align) >
+             (char *) flash->start + flash->size) {
+    MG_ERROR(("Flash overflow: attempting to write past the flash boundary"));
+  } else {
+    size_t len_aligned_down = MG_ROUND_DOWN(len, flash->align);
+    if (len_aligned_down) {
+      ok = flash->write_fn(s_flash_addr, buf, len_aligned_down);
+    }
+    if (len_aligned_down < len) {
+      size_t left = len - len_aligned_down;
+      char *tmp = (char *) alloca(flash->align);
+      memset(tmp, 0xff, flash->align);
+      memcpy(tmp, (char *) buf + len_aligned_down, left);
+      ok = flash->write_fn(s_flash_addr + len_aligned_down, tmp, flash->align);
+    }
+    s_crc32 = mg_crc32(s_crc32, (char *) buf, len);  // Update CRC
+    MG_DEBUG(("%#x %p %lu -> %d", s_flash_addr - len, buf, len, ok));
+    s_flash_addr += len;
+  }
+  return ok;
+}
+
+bool mg_ota_flash_end(struct mg_flash *flash) {
+  char *base = (char *) flash->start + flash->size / 2;
+  bool ok = false;
+  int prev_state = MG_OTA_STATE_GET();
+  if (s_size) {
+    size_t size = (size_t) (s_flash_addr - base);
+    uint32_t crc32 = mg_crc32(0, base, s_size);
+    if (size == s_size && crc32 == s_crc32) ok = true;
+    MG_DEBUG(("CRC: %x/%x, size: %lu/%lu, status: %s", s_crc32, crc32, s_size,
+              size, ok ? "ok" : "fail"));
+#ifdef MG_OTA_PUBLIC_KEY
+    if (ok) {
+      bool signed_fw = s_size > 68 &&
+                       memcmp((uint8_t *) base + s_size - 4, "MGSG", 4) == 0;
+      if (signed_fw) {
+        static const uint8_t s_pubkey[] = MG_OTA_PUBLIC_KEY;
+        uint8_t hash[32];
+        size_t fw_size = s_size - 68;  // strip 64-byte sig + 4-byte magic
+        mg_sha256(hash, (uint8_t *) base, fw_size);
+        ok = mg_p256_verify(s_pubkey, hash, sizeof(hash),
+                            (uint8_t *) base + fw_size) == 1;
+        MG_INFO(("Signature: %s", ok ? "ok" : "fail"));
+      } else {
+        ok = false;
+        MG_ERROR(("Unsigned firmware rejected"));
+      }
+    }
+#endif
+    s_size = 0;
+    if (ok) MG_OTA_STATE_SET(MG_OTA_TESTING);
+    if (ok) ok = flash->swap_fn();
+    if (!ok) MG_OTA_STATE_SET(prev_state); // undo state in case of failure
+  }
+  MG_INFO(("Finishing OTA: %s", ok ? "ok" : "fail"));
+  return ok;
+}
+
 #ifdef MG_ENABLE_LINES
 #line 1 "src/ota_ch32v307.c"
 #endif
+
 
 
 
@@ -12554,8 +12185,10 @@ static struct mg_flash s_mg_flash_ch32v307 = {
     480 * 1024,           // Size, first 320k is 0-wait
     4 * 1024,             // Sector size, 4k
     4,                    // Align, 32 bit
+    mg_flash_read_xip,
     mg_ch32v307_write,
     mg_ch32v307_swap,
+    NULL,  // No init
 };
 
 #define FLASH_BASE 0x40022000
@@ -12678,6 +12311,8 @@ bool mg_ota_end(void) {
 #endif
 
 
+
+
 #if MG_ARCH == MG_ARCH_ESP32 && MG_OTA == MG_OTA_ESP32
 
 static const esp_partition_t *s_ota_update_partition;
@@ -12740,7 +12375,54 @@ bool mg_ota_end(void) {
 
 
 
+
 #if MG_OTA >= MG_OTA_RT1020 && MG_OTA <= MG_OTA_RT1180
+
+// Take non-specified Flash chip settings from dev board family
+#if MG_OTA == MG_OTA_RT1050
+#ifndef MG_IMXRT_HYPER
+#define MG_IMXRT_HYPER 1
+#endif
+#ifndef MG_IMXRT_SECTOR_SIZE
+#define MG_IMXRT_SECTOR_SIZE (256 * 1024)
+#endif
+#ifndef MG_IMXRT_BLOCK_SIZE
+#define MG_IMXRT_BLOCK_SIZE (256 * 1024)
+#endif
+#ifndef MG_IMXRT_PAGE_SIZE
+#define MG_IMXRT_PAGE_SIZE 512
+#endif
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (64 * 1024 * 1024)
+#endif
+#else  // rest of the boards
+#ifndef MG_IMXRT_HYPER
+#define MG_IMXRT_HYPER 0
+#endif
+#ifndef MG_IMXRT_SECTOR_SIZE
+#define MG_IMXRT_SECTOR_SIZE (4 * 1024)
+#endif
+#ifndef MG_IMXRT_BLOCK_SIZE
+#define MG_IMXRT_BLOCK_SIZE (64 * 1024)
+#endif
+#ifndef MG_IMXRT_PAGE_SIZE
+#define MG_IMXRT_PAGE_SIZE 256
+#endif
+#if MG_OTA == MG_OTA_RT1180  // now define per-board flash size
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (16 * 1024 * 1024)
+#endif
+#else  // rest of the boards
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (8 * 1024 * 1024)
+#endif  // default flash size gate
+#endif  // per-board flash size
+#endif  // default flash settings
+
+#ifndef MG_IMXRT_PARAM_SECTOR_COUNT
+// Number of small parameter sectors at the bottom of flash
+#define MG_IMXRT_PARAM_SECTOR_COUNT 0
+#endif
 
 static bool mg_imxrt_write(void *, const void *, size_t);
 static bool mg_imxrt_swap(void);
@@ -12759,12 +12441,14 @@ static bool mg_imxrt_swap(void);
 #define FLEXSPI_NOR_INSTANCE 2
 #endif
 
-#if MG_OTA == MG_OTA_RT1050
-#define MG_IMXRT_SECTOR_SIZE (256 * 1024)
-#define MG_IMXRT_PAGE_SIZE 512
+#if MG_OTA == MG_OTA_RT1180
+#ifndef MG_FLEXSPI_SERIAL_CLK_FREQ
+#define MG_FLEXSPI_SERIAL_CLK_FREQ 5  // 100MHz
+#endif
 #else
-#define MG_IMXRT_SECTOR_SIZE (4 * 1024)
-#define MG_IMXRT_PAGE_SIZE 256
+#ifndef MG_FLEXSPI_SERIAL_CLK_FREQ
+#define MG_FLEXSPI_SERIAL_CLK_FREQ 7  // 133MHz
+#endif
 #endif
 
 // TODO(): fill at init, support more devices in a dynamic way
@@ -12774,8 +12458,10 @@ static struct mg_flash s_mg_flash_imxrt = {
     4 * 1024 * 1024,                // Size, 4mb
     MG_IMXRT_SECTOR_SIZE,           // Sector size
     MG_IMXRT_PAGE_SIZE,             // Align
+    mg_flash_read_xip,
     mg_imxrt_write,
     mg_imxrt_swap,
+    NULL,  // No init
 };
 
 struct mg_flexspi_lut_seq {
@@ -12870,6 +12556,7 @@ struct mg_flexspi_nor_config {
 #define MG_FLEXSPI_4PAD 2
 #define MG_FLEXSPI_8PAD 3
 
+// [1]'s 0x06 sets 6 post-read latency cycles, otherwise use a lower speed
 #define MG_FLEXSPI_QSPI_LUT                                                    \
   {                                                                            \
     [0] = MG_FLEXSPI_LUT_SEQ(MG_CMD_SDR, MG_FLEXSPI_1PAD, 0xEB, MG_RADDR_SDR,  \
@@ -12892,6 +12579,7 @@ struct mg_flexspi_nor_config {
                                       MG_STOP, MG_FLEXSPI_1PAD, 0x0),          \
   }
 
+// [1]'s 0x0c sets HyperBus post-address latency; use a lower speed if needed
 #define MG_FLEXSPI_HYPER_LUT                                                  \
   {                                                                           \
     [0] = MG_FLEXSPI_LUT_SEQ(MG_CMD_DDR, MG_FLEXSPI_8PAD, 0xA0, MG_RADDR_DDR, \
@@ -13096,7 +12784,11 @@ struct mg_flexspi_nor_driver_interface {
 #endif
 
 #if MG_OTA <= MG_OTA_RT1064
+#if MG_OTA == MG_OTA_RT1064
+#define MG_FLEXSPI_BASE 0x402A4000
+#else
 #define MG_FLEXSPI_BASE 0x402A8000
+#endif
 #define flexspi_nor                                                          \
   (*((struct mg_flexspi_nor_driver_interface **) (*(uint32_t *) 0x0020001c + \
                                                   16)))
@@ -13114,15 +12806,31 @@ struct mg_flexspi_nor_driver_interface {
 
 static bool s_flash_irq_disabled;
 
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+MG_IRAM static size_t flash_sector_size(volatile uint32_t *dst) {
+  char *base = (char *) s_mg_flash_imxrt.start;
+  size_t offset = (size_t) ((char *) dst - base);
+  size_t params = MG_IMXRT_PARAM_SECTOR_COUNT * MG_IMXRT_SECTOR_SIZE;
+  if (offset >= params) return MG_IMXRT_BLOCK_SIZE;
+  return s_mg_flash_imxrt.secsz;
+}
+#endif
+
 MG_IRAM static bool flash_page_start(volatile uint32_t *dst) {
   char *base = (char *) s_mg_flash_imxrt.start,
        *end = base + s_mg_flash_imxrt.size;
   volatile char *p = (char *) dst;
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  return p >= base && p < end && ((p - base) % flash_sector_size(dst)) == 0;
+#else
   return p >= base && p < end && ((p - base) % s_mg_flash_imxrt.secsz) == 0;
+#endif
 }
 
-#if MG_OTA == MG_OTA_RT1050
-// Configuration for Hyper flash memory
+#if MG_IMXRT_HYPER
+// Configuration for HyperFlash memory
+// serialClkFreq, dataValidTime, and lookupTable (MG_FLEXSPI_HYPER_LUT code)
+// must agree to flash specs
 static struct mg_flexspi_nor_config default_config = {
     .memConfig =
         {
@@ -13136,8 +12844,8 @@ static struct mg_flexspi_nor_config default_config = {
                 MG_BIT(6) | MG_BIT(4) | MG_BIT(3) | MG_BIT(0),
             .deviceType = 1,  // serial NOR
             .sflashPadType = 8,
-            .serialClkFreq = 7,  // 133MHz
-            .sflashA1Size = 64 * 1024 * 1024,
+            .serialClkFreq = MG_FLEXSPI_SERIAL_CLK_FREQ,
+            .sflashA1Size = MG_IMXRT_FLASH_SIZE,
             .dataValidTime = {15, 0},
             .busyOffset = 15,
             .busyBitPolarity = 1,
@@ -13145,22 +12853,16 @@ static struct mg_flexspi_nor_config default_config = {
             .lookupTable = MG_FLEXSPI_HYPER_LUT,
             .lutCustomSeq = MG_LUT_CUSTOM_SEQ,
         },
-    .pageSize = 512,
-    .sectorSize = 256 * 1024,
+    .pageSize = MG_IMXRT_PAGE_SIZE,
+    .sectorSize = MG_IMXRT_SECTOR_SIZE,
     .ipcmdSerialClkFreq = 1,
     .serialNorType = 1u,
-    .blockSize = 256 * 1024,
+    .blockSize = MG_IMXRT_BLOCK_SIZE,
     .isUniformBlockSize = true};
 #else
-// Note: this QSPI configuration works for RTs supporting QSPI
 // Configuration for QSPI memory
-#if MG_OTA == MG_OTA_RT1180
-#define MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ 5  // 100MHz
-#define MG_FLEXSPI_QSPI_FLASH_SIZE (16 * 1024 * 1024)
-#else
-#define MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ 7  // 133MHz
-#define MG_FLEXSPI_QSPI_FLASH_SIZE (8 * 1024 * 1024)
-#endif
+// serialClkFreq (AHB/read clock) and lookupTable (MG_FLEXSPI_QSPI_LUT code)
+// must agree to flash specs
 static struct mg_flexspi_nor_config default_config = {
     .memConfig = {.tag = MG_FLEXSPI_CFG_BLK_TAG,
                   .version = MG_FLEXSPI_CFG_BLK_VERSION,
@@ -13170,13 +12872,13 @@ static struct mg_flexspi_nor_config default_config = {
                   .controllerMiscOption = MG_BIT(4),
                   .deviceType = 1,  // serial NOR
                   .sflashPadType = 4,
-                  .serialClkFreq = MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ,
-                  .sflashA1Size = MG_FLEXSPI_QSPI_FLASH_SIZE,
+                  .serialClkFreq = MG_FLEXSPI_SERIAL_CLK_FREQ,
+                  .sflashA1Size = MG_IMXRT_FLASH_SIZE,
                   .lookupTable = MG_FLEXSPI_QSPI_LUT},
-    .pageSize = 256,
-    .sectorSize = 4 * 1024,
+    .pageSize = MG_IMXRT_PAGE_SIZE,
+    .sectorSize = MG_IMXRT_SECTOR_SIZE,
     .ipcmdSerialClkFreq = 1,
-    .blockSize = 64 * 1024,
+    .blockSize = MG_IMXRT_BLOCK_SIZE,
     .isUniformBlockSize = false};
 #endif
 
@@ -13226,8 +12928,13 @@ MG_IRAM static bool flash_erase(struct mg_flexspi_nor_config *config,
 
   void *dst = (void *) ((char *) addr - (char *) s_mg_flash_imxrt.start);
 
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  bool ok = (flexspi_nor->erase(FLEXSPI_NOR_INSTANCE, config, (uint32_t) dst,
+                                flash_sector_size(addr)) == 0);
+#else
   bool ok = (flexspi_nor->erase(FLEXSPI_NOR_INSTANCE, config, (uint32_t) dst,
                                 s_mg_flash_imxrt.secsz) == 0);
+#endif
   MG_DEBUG(("Sector starting at %p erasure: %s", addr, ok ? "ok" : "fail"));
   return ok;
 }
@@ -13246,9 +12953,45 @@ MG_IRAM static bool mg_imxrt_erase(void *addr) {
 }
 #endif
 
+MG_IRAM static void flash_sync(void *addr, size_t len) {
+  // Include any sectors erased while programming their first page
+  size_t ss = s_mg_flash_imxrt.secsz, es = ss;
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  ss = flash_sector_size(addr);
+  es = flash_sector_size((void *) ((uintptr_t) addr + len - 1));
+#endif
+  uintptr_t start = MG_ROUND_DOWN((uintptr_t) addr, ss);
+  uintptr_t end = MG_ROUND_UP((uintptr_t) addr + len, es);
+
+  MG_DSB();
+  // Reset the FlexSPI AHB read buffers and IP FIFOs, even with CPU caches off
+  while ((MG_REG(MG_FLEXSPI_BASE + 0xe0) & 3U) != 3U) (void) 0;  // STS0
+  MG_REG(MG_FLEXSPI_BASE) |= MG_BIT(0);                         // MCR0 SWRESET
+  while (MG_REG(MG_FLEXSPI_BASE) & MG_BIT(0)) (void) 0;
+
+#if MG_OTA == MG_OTA_RT1180
+  uintptr_t cache = 0x44400000;  // XCACHE_PC (CM33)
+  if (MG_REG(cache) & MG_BIT(0)) {  // CCR ENCACHE
+    // CLCR: invalidate by physical address. Cache lines are 16 bytes
+    MG_SET_BITS(MG_REG(cache + 4), 3U << 24, MG_BIT(24) | MG_BIT(26));
+    for (; start < end; start += 16) {
+      MG_REG(cache + 8) = (uint32_t) start | MG_BIT(0);  // CSAR: address | LGO
+      while (MG_REG(cache + 8) & MG_BIT(0)) (void) 0;
+    }
+  }
+#else
+  if (MG_REG(0xe000ed14) & MG_BIT(16)) {  // CM7 SCB CCR: D-cache enabled
+    for (; start < end; start += 32) {
+      MG_REG(0xe000ef5c) = (uint32_t) start;  // DCIMVAC
+    }
+  }
+#endif
+  MG_DSB();
+}
+
 MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
   struct mg_flexspi_nor_config config, *config_ptr = &config;
-  bool ok = false;
+  bool ok = false, sync = false;
   // Interrupts must be disabled before calls to ROM API in RT1020 and 1060
   MG_ARM_DISABLE_IRQ();
   if (flexspi_nor_get_config(&config_ptr) != 0) goto fwxit;
@@ -13269,6 +13012,7 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
   ok = true;
 
   while (ok && src < end) {
+    sync = true;  // Erase/program may modify flash even on failure
     if (flash_page_start(dst) && flash_erase(config_ptr, dst) == false) {
       ok = false;
       break;
@@ -13290,14 +13034,13 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
       }
 #else
       // When supported, prefer the read API call.
-      uint32_t src_ofs =
-          (uint32_t) src - (uint32_t) s_mg_flash_imxrt.start;
-      status = flexspi_nor->read(FLEXSPI_NOR_INSTANCE, config_ptr, tmp,
-                                 src_ofs, s_mg_flash_imxrt.align);
+      uint32_t src_ofs = (uint32_t) src - (uint32_t) s_mg_flash_imxrt.start;
+      status = flexspi_nor->read(FLEXSPI_NOR_INSTANCE, config_ptr, tmp, src_ofs,
+                                 s_mg_flash_imxrt.align);
 #endif
       if (status == 0) {
-        status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr,
-                                      dst_ofs, tmp);
+        status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr, dst_ofs,
+                                      tmp);
       }
     } else {
       status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr,
@@ -13311,6 +13054,7 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
   }
   MG_DEBUG(("Flash write %lu bytes @ %p: %s.", len, dst, ok ? "ok" : "fail"));
 fwxit:
+  if (sync) flash_sync(addr, len);
   if (!s_flash_irq_disabled) MG_ARM_ENABLE_IRQ();
   return ok;
 }
@@ -13329,7 +13073,11 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
 }
 
 MG_IRAM static bool mg_imxrt_swap(void) {
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  size_t ss = MG_IMXRT_BLOCK_SIZE;
+#else
   size_t ss = s_mg_flash_imxrt.secsz;
+#endif
   char *p1 = (char *) s_mg_flash_imxrt.start;
   char *p2 = p1 + s_mg_flash_imxrt.size / 2;
   size_t s = s_mg_flash_imxrt.size / 2 - ss;
@@ -13343,7 +13091,11 @@ MG_IRAM static bool mg_imxrt_swap(void) {
 }
 
 bool mg_ota_begin(size_t new_firmware_size) {
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  size_t max = s_mg_flash_imxrt.size / 2 - MG_IMXRT_BLOCK_SIZE;
+#else
   size_t max = s_mg_flash_imxrt.size / 2 - s_mg_flash_imxrt.secsz;
+#endif
   if (new_firmware_size > max) {
     MG_ERROR(("Firmware %lu too big for single-bank OTA, max %lu",
               new_firmware_size, max));
@@ -13364,8 +13116,154 @@ struct mg_flash *mg_flash = &s_mg_flash_imxrt;
 #endif
 
 #ifdef MG_ENABLE_LINES
+#line 1 "src/ota_mcxe247.c"
+#endif
+
+
+
+
+
+#if MG_OTA == MG_OTA_MCXE247
+
+// MCXE24XRM, chapter 32: FTFC, 4 KiB sectors, 8-byte program phrases
+// Use all 1.5 MiB of program flash as two 0xc0000-byte slots
+// FlexNVM remains untouched, the last sector of slot 2 is swap scratch
+#define MG_MCXE247_SLOT_SIZE 0xc0000U
+#define MG_MCXE247_SECTOR_SIZE 0x1000U
+#define MG_MCXE247_ALIGN 8U
+#define MG_MCXE247_FSTAT (*(volatile uint8_t *) 0x40020000U)
+#define MG_MCXE247_FCCOB(n) MG_REG(0x40020004U + (n) * 4U)
+#define MG_MCXE247_CACHE 0xe0082000U     // LMEM_PCCCR
+#define MG_MCXE247_PREFETCH 0x40001400U  // MSCM_OCMDR0
+#define MG_MCXE247_PMSTAT 0x4007e014U    // SMC_PMSTAT
+
+static bool mg_mcxe247_write(void *, const void *, size_t);
+static bool mg_mcxe247_swap(void);
+
+static struct mg_flash s_mg_flash_mcxe247 = {
+    .start = (void *) 0,
+    .size = 2U * MG_MCXE247_SLOT_SIZE,
+    .secsz = MG_MCXE247_SECTOR_SIZE,
+    .align = MG_MCXE247_ALIGN,
+    .read_fn = mg_flash_read_xip,
+    .write_fn = mg_mcxe247_write,
+    .swap_fn = mg_mcxe247_swap,
+};
+
+static bool s_flash_irq_disabled;
+
+MG_IRAM static bool mcxe247_command(uint32_t command, uint32_t addr) {
+  while ((MG_MCXE247_FSTAT & 0x80U) == 0) (void) 0;  // CCIF
+  MG_MCXE247_FSTAT = 0x70U;  // Clear RDCOLERR, ACCERR, FPVIOL (W1C)
+  MG_MCXE247_FCCOB(0) = command << 24 | addr;
+  MG_DSB();
+  MG_MCXE247_FSTAT = 0x80U;  // Launch command by clearing CCIF
+  while ((MG_MCXE247_FSTAT & 0x80U) == 0) (void) 0;
+  return (MG_MCXE247_FSTAT & 0x71U) == 0;  // Errors, including MGSTAT0
+}
+
+MG_IRAM static bool mg_mcxe247_write(void *addr, const void *buf, size_t len) {
+  uintptr_t dst = (uintptr_t) addr;
+  const volatile uint8_t *src = (const volatile uint8_t *) buf;
+  uint32_t prefetch;
+  bool ok = true;
+  if (dst >= 2U * MG_MCXE247_SLOT_SIZE ||
+      len > 2U * MG_MCXE247_SLOT_SIZE - dst || dst % MG_MCXE247_ALIGN != 0 ||
+      len % MG_MCXE247_ALIGN != 0) {
+    return false;
+  }
+  if (len == 0) return true;
+  if (MG_REG(MG_MCXE247_PMSTAT) != 1) return false;  // FTFC unavailable in HSRUN/VLPR
+  MG_ARM_DISABLE_IRQ();
+  MG_REG(0x40065080U) |= MG_BIT(30);  // PCC_FTFC: clock gate enable
+  while ((MG_MCXE247_FSTAT & 0x80U) == 0) (void) 0;
+  prefetch = MG_REG(MG_MCXE247_PREFETCH);
+  MG_REG(MG_MCXE247_PREFETCH) = prefetch | 0x30U;  // Disable/clear speculation buffer
+  MG_DSB();
+  ok = (MG_REG(MG_MCXE247_PREFETCH) & 0x30U) == 0x30U;  // May be write-locked
+  while (len > 0 && ok) {
+    if (dst % MG_MCXE247_SECTOR_SIZE == 0) {
+      ok = mcxe247_command(0x09U, (uint32_t) dst);  // Erase sector
+      if (!ok) break;
+    }
+    // Load the source before launching FTFC, even for flash-to-flash copies
+    // FCCOB words have the same byte order as the SDK's FTFC phrase driver
+    for (size_t i = 0; i < 2; i++) {
+      uint32_t word = 0;
+      for (size_t j = 0; j < 4; j++) {
+        word |= (uint32_t) src[i * 4 + j] << (j * 8);
+      }
+      MG_MCXE247_FCCOB(i + 1) = word;
+    }
+    ok = mcxe247_command(0x07U, (uint32_t) dst);  // Program phrase
+    dst += MG_MCXE247_ALIGN;
+    src += MG_MCXE247_ALIGN;
+    len -= MG_MCXE247_ALIGN;
+  }
+  // Invalidate stale flash lines before any CRC, source reads or code fetches
+  MG_REG(MG_MCXE247_PREFETCH) = prefetch;
+  MG_DSB();
+  if (!s_flash_irq_disabled) MG_ARM_ENABLE_IRQ();
+  return ok;
+}
+
+MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
+  char *scratch = p2 + s;
+  for (size_t ofs = 0; ofs < s; ofs += ss) {
+    MG_OTA_ROLLBACK_TIMER_FEED();
+    mg_mcxe247_write(scratch, p1 + ofs, ss);
+    MG_OTA_ROLLBACK_TIMER_FEED();
+    mg_mcxe247_write(p1 + ofs, p2 + ofs, ss);
+    MG_OTA_ROLLBACK_TIMER_FEED();
+    mg_mcxe247_write(p2 + ofs, scratch, ss);
+  }
+  *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004;
+}
+
+MG_IRAM static bool mg_mcxe247_swap(void) {
+  size_t ss = s_mg_flash_mcxe247.secsz;
+  char *p1 = (char *) s_mg_flash_mcxe247.start;
+  char *p2 = p1 + s_mg_flash_mcxe247.size / 2;
+  size_t s = s_mg_flash_mcxe247.size / 2 - ss;
+  if (MG_REG(MG_MCXE247_PMSTAT) != 1) return false;
+  MG_INFO(("Swapping partitions, %u bytes. Do NOT power off", (unsigned) s));
+  MG_OTA_ROLLBACK_TIMER_FEED();
+  mg_log_level = MG_LL_NONE;
+  s_flash_irq_disabled = true;
+  MG_ARM_DISABLE_IRQ();
+  single_bank_swap(p1, p2, s, ss);
+  return true;  // Unreachable
+}
+
+bool mg_ota_begin(size_t new_firmware_size) {
+  size_t max = MG_MCXE247_SLOT_SIZE - MG_MCXE247_SECTOR_SIZE;
+  if (new_firmware_size == 0 || new_firmware_size > max) {
+    MG_ERROR(
+        ("Firmware %lu too big or empty, max %lu", new_firmware_size, max));
+    return false;
+  }
+  if (MG_REG(MG_MCXE247_PMSTAT) != 1) {
+    MG_ERROR(("MCXE247 OTA requires RUN mode"));
+    return false;
+  }
+  return mg_ota_flash_begin(new_firmware_size, &s_mg_flash_mcxe247);
+}
+
+bool mg_ota_write(const void *buf, size_t len) {
+  return mg_ota_flash_write(buf, len, &s_mg_flash_mcxe247);
+}
+
+bool mg_ota_end(void) {
+  return mg_ota_flash_end(&s_mg_flash_mcxe247);
+}
+
+struct mg_flash *mg_flash = &s_mg_flash_mcxe247;
+#endif
+
+#ifdef MG_ENABLE_LINES
 #line 1 "src/ota_mcxn.c"
 #endif
+
 
 
 
@@ -13380,14 +13278,17 @@ struct mg_flash *mg_flash = &s_mg_flash_imxrt;
 
 static bool mg_mcxn_write(void *, const void *, size_t);
 static bool mg_mcxn_swap(void);
+static bool mg_mcxn_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_mcxn = {
     (void *) 0,  // Start, filled at init
     0,           // Size, filled at init
     0,           // Sector size, filled at init
     0,           // Align, filled at init
+    mg_flash_read_xip,
     mg_mcxn_write,
     mg_mcxn_swap,
+    mg_mcxn_init,
 };
 
 struct mg_flash_config {
@@ -13529,22 +13430,27 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
   *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004;
 }
 
-bool mg_ota_begin(size_t new_firmware_size) {
+// Fills flash start, size, sector size and alignment from the ROM driver
+static bool mg_mcxn_init(struct mg_flash *flash) {
   uint32_t status;
   struct mg_flash_config config;
   if ((status = mg_flash_driver->init(&config)) != 0) {
     MG_ERROR(("Flash driver init error: %lu", status));
     return false;
   }
-  s_mg_flash_mcxn.start = (void *) config.addr;
-  s_mg_flash_mcxn.size = config.size;
-  s_mg_flash_mcxn.secsz = config.sector_size;
-  s_mg_flash_mcxn.align = config.page_size;
+  flash->start = (void *) config.addr;
+  flash->size = config.size;
+  flash->secsz = config.sector_size;
+  flash->align = config.page_size;
   mg_flash_driver->deinit(&config);
   MG_DEBUG(
       ("%lu-byte flash @%p, using %lu-byte sectors with %lu-byte-aligned pages",
-       s_mg_flash_mcxn.size, s_mg_flash_mcxn.start, s_mg_flash_mcxn.secsz,
-       s_mg_flash_mcxn.align));
+       flash->size, flash->start, flash->secsz, flash->align));
+  return true;
+}
+
+bool mg_ota_begin(size_t new_firmware_size) {
+  if (!mg_mcxn_init(&s_mg_flash_mcxn)) return false;
   return mg_ota_flash_begin(new_firmware_size, &s_mg_flash_mcxn);
 }
 
@@ -13584,7 +13490,15 @@ struct mg_flash *mg_flash = &s_mg_flash_mcxn;
 
 
 
+
 #if MG_OTA == MG_OTA_MCXW71
+
+#define MG_MCXW71_MCM_CPCR2 0xe0080034U  // Core Platform Control 2
+#if defined(__ARM_FEATURE_CMSE) && (__ARM_FEATURE_CMSE & 2)
+#define MG_MCXW71_FMU ((void *) 0x50020000U)
+#else
+#define MG_MCXW71_FMU ((void *) 0x40020000U)
+#endif
 
 // MCXW71SRM, section 11.2: ROM flash API, 8 KB sectors, 16-byte phrases,
 // 128-byte pages. Only the CM33 application flash is used; RF flash and IFR
@@ -13615,11 +13529,14 @@ static struct mg_mcxw71_flash_config s_mcxw71_config;
 static size_t s_mcxw71_size, s_mcxw71_received, s_mcxw71_pending;
 static uint32_t s_mcxw71_buf[4];
 static bool s_mcxw71_failed;
+static bool s_flash_irq_disabled;
 
 static bool mg_mcxw71_write(void *, const void *, size_t);
 static bool mg_mcxw71_swap(void);
+static bool mg_mcxw71_init(struct mg_flash *);
 static struct mg_flash s_mg_flash_mcxw71 = {
-    (void *) 0, 0x100000, 8192, 16, mg_mcxw71_write, mg_mcxw71_swap};
+    (void *) 0,        0x100000,        8192,           16,
+    mg_flash_read_xip, mg_mcxw71_write, mg_mcxw71_swap, mg_mcxw71_init};
 struct mg_flash *mg_flash = &s_mg_flash_mcxw71;
 
 // Everything called while flash is busy, or after the application has been
@@ -13627,13 +13544,12 @@ struct mg_flash *mg_flash = &s_mg_flash_mcxw71;
 MG_IRAM static bool mg_mcxw71_write(void *addr, const void *buf, size_t len) {
   uintptr_t dst = (uintptr_t) addr;
   const volatile uint8_t *src = (const volatile uint8_t *) buf;
-  uint32_t irq, status = 0;
+  uint32_t status = 0;
   if (dst >= s_mg_flash_mcxw71.size || len > s_mg_flash_mcxw71.size - dst ||
       (dst % 16) != 0 || (len % 16) != 0)
     return false;
 
-  irq = __get_PRIMASK();
-  __disable_irq();
+  MG_ARM_DISABLE_IRQ();
   while (len > 0 && status == 0) {
     uint32_t words[32];  // ROM needs a word-aligned source in RAM
     volatile uint8_t *p = (volatile uint8_t *) words;
@@ -13642,28 +13558,27 @@ MG_IRAM static bool mg_mcxw71_write(void *addr, const void *buf, size_t len) {
 
     // Match the MCUXpresso ROM wrappers' cache maintenance. Interrupts stay
     // masked until the flash command completes and stale cache data is gone.
-    MCM->CPCR2 |= MCM_CPCR2_CCBC_MASK;
-    __DSB();
-    __ISB();
+    MG_REG(MG_MCXW71_MCM_CPCR2) |= 1U;  // CCBC: clear code bus cache
+    MG_DSB();
     if ((dst % 8192) == 0) {
       status = MG_MCXW71_FLASH_API->erase(
-          &s_mcxw71_config, FMU0, (uint32_t) dst, 8192, MG_MCXW71_ERASE_KEY);
+          &s_mcxw71_config, MG_MCXW71_FMU, (uint32_t) dst, 8192,
+          MG_MCXW71_ERASE_KEY);
     }
     if (status == 0) {
       if (n == 128) {
-        status = MG_MCXW71_FLASH_API->page(&s_mcxw71_config, FMU0,
+        status = MG_MCXW71_FLASH_API->page(&s_mcxw71_config, MG_MCXW71_FMU,
                                            (uint32_t) dst, words, 128);
       } else {
-        status = MG_MCXW71_FLASH_API->phrase(&s_mcxw71_config, FMU0,
+        status = MG_MCXW71_FLASH_API->phrase(&s_mcxw71_config, MG_MCXW71_FMU,
                                              (uint32_t) dst, words, 16);
       }
     }
-    MCM->CPCR2 |= MCM_CPCR2_CCBC_MASK;
-    __DSB();
-    __ISB();
+    MG_REG(MG_MCXW71_MCM_CPCR2) |= 1U;  // CCBC: clear code bus cache
+    MG_DSB();
     dst += n, src += n, len -= n;
   }
-  __set_PRIMASK(irq);
+  if (!s_flash_irq_disabled) MG_ARM_ENABLE_IRQ();
   return status == 0;
 }
 
@@ -13675,33 +13590,29 @@ static bool mg_mcxw71_swap(void) {
 
 MG_IRAM static void mg_mcxw71_apply(size_t size) {
   size_t ofs, half = s_mg_flash_mcxw71.size / 2;
-  __disable_irq();
-  SysTick->CTRL = 0;
-  for (ofs = 0; ofs < size; ofs += 8192) {
-    if (!mg_mcxw71_write((void *) (uintptr_t) ofs,
-                         (const void *) (uintptr_t) (half + ofs), 8192)) {
-      // The application may already be erased. Stay in RAM for debugger
-      // recovery rather than return to partially overwritten flash.
-      for (;;) __NOP();
-    }
-  }
-  __DSB();
-  SCB->AIRCR = 0x05fa0004U;
-  __DSB();
-  for (;;) __NOP();
+  s_flash_irq_disabled = true;
+  MG_ARM_DISABLE_IRQ();
+  for (ofs = 0; ofs < size; ofs += 8192)
+    mg_mcxw71_write((char *) ofs, (char *) (half + ofs), 8192);
+  *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004; // SCB->AIRCR
 }
 
-bool mg_ota_begin(size_t new_firmware_size) {
-  uint32_t status;
-  if (s_mcxw71_size != 0 || new_firmware_size == 0) return false;
-  status = MG_MCXW71_FLASH_API->init(&s_mcxw71_config);
+// Initialises the ROM flash API and fills the flash size
+static bool mg_mcxw71_init(struct mg_flash *flash) {
+  uint32_t status = MG_MCXW71_FLASH_API->init(&s_mcxw71_config);
   if (status != 0 || s_mcxw71_config.mem[0].base != 0 ||
       s_mcxw71_config.mem[0].size < 16384 ||
       (s_mcxw71_config.mem[0].size % 16384) != 0) {
     MG_ERROR(("Flash init failed: %lu", (unsigned long) status));
     return false;
   }
-  s_mg_flash_mcxw71.size = s_mcxw71_config.mem[0].size;
+  flash->size = s_mcxw71_config.mem[0].size;
+  return true;
+}
+
+bool mg_ota_begin(size_t new_firmware_size) {
+  if (s_mcxw71_size != 0 || new_firmware_size == 0) return false;
+  if (!mg_mcxw71_init(&s_mg_flash_mcxw71)) return false;
   if (!mg_ota_flash_begin(new_firmware_size, &s_mg_flash_mcxw71)) return false;
   s_mcxw71_size = new_firmware_size;
   s_mcxw71_received = s_mcxw71_pending = 0;
@@ -13769,6 +13680,7 @@ bool mg_ota_end(void) {
 
 
 
+
 #if MG_OTA == MG_OTA_PICOSDK
 
 // Both RP2040 and RP2350 have no flash, low-level flash access support in
@@ -13788,7 +13700,10 @@ static struct mg_flash s_mg_flash_picosdk = {
 #endif
     FLASH_SECTOR_SIZE,  // Sector size, from hardware_flash
     FLASH_PAGE_SIZE,    // Align, from hardware_flash
-    mg_picosdk_write,      mg_picosdk_swap,
+    mg_flash_read_xip,
+    mg_picosdk_write,
+    mg_picosdk_swap,
+    NULL,  // No init
 };
 
 #define MG_MODULO2(x, m) ((x) & ((m) -1))
@@ -13952,6 +13867,7 @@ struct mg_flash *mg_flash = &s_mg_flash_picosdk;
 
 
 
+
 #if MG_OTA == MG_OTA_RW612
 
 MG_IRAM static bool mg_frdm_write(void *, const void *, size_t);
@@ -13961,8 +13877,10 @@ static struct mg_flash s_mg_flash_frdm = {(void *) 0x08000000,  // Start,
                                           0x200000,             // Size
                                           0x1000,               // Sector size
                                           0x100,                // Align
+                                          mg_flash_read_xip,
                                           mg_frdm_write,
-                                          mg_frdm_swap};
+                                          mg_frdm_swap,
+                                          NULL};  // No init
 
 struct mg_flexspi_lut_seq {
   uint8_t seqNum;
@@ -14214,9 +14132,33 @@ MG_IRAM static void flash_wait(void) {
 
 static bool s_flash_irq_disabled;
 
+MG_IRAM static void flash_sync(void *addr, size_t len) {
+  // Include any sectors erased while programming their first page
+  size_t ss = s_mg_flash_frdm.secsz;
+  uintptr_t start = MG_ROUND_DOWN((uintptr_t) addr, ss);
+  uintptr_t end = MG_ROUND_UP((uintptr_t) addr + len, ss);
+  uintptr_t cache = 0x40033800;  // CACHE64_CTRL0 CCR (base + 0x800)
+
+  MG_DSB();
+  // Reset the FlexSPI AHB read buffers and IP FIFOs, even with CPU caches off
+  while ((MG_REG(MG_FLEXSPI_BASE + 0xe0) & 3U) != 3U) (void) 0;  // STS0
+  MG_REG(MG_FLEXSPI_BASE) |= MG_BIT(0);                         // MCR0 SWRESET
+  while (MG_REG(MG_FLEXSPI_BASE) & MG_BIT(0)) (void) 0;
+
+  if (MG_REG(cache) & MG_BIT(0)) {  // CCR ENCACHE
+    // CLCR: invalidate by physical address. Cache lines are 32 bytes
+    MG_SET_BITS(MG_REG(cache + 4), 3U << 24, MG_BIT(24) | MG_BIT(26));
+    for (; start < end; start += 32) {
+      MG_REG(cache + 8) = (uint32_t) start | MG_BIT(0);  // CSAR: address | LGO
+      while (MG_REG(cache + 8) & MG_BIT(0)) (void) 0;
+    }
+  }
+  MG_DSB();
+}
+
 MG_IRAM static bool mg_frdm_write(void *addr, const void *buf, size_t len) {
   struct mg_flexspi_nor_config config;
-  bool ok = false;
+  bool ok = false, sync = false;
   MG_ARM_DISABLE_IRQ();
   if (flash_init() != 0) goto fwxit;
   if (flexspi_nor_get_config(&config) != 0) goto fwxit;
@@ -14235,6 +14177,7 @@ MG_IRAM static bool mg_frdm_write(void *addr, const void *buf, size_t len) {
   ok = true;
 
   while (ok && src < end) {
+    sync = true;  // Erase/program may modify flash even on failure
     if (flash_page_start(dst) && flash_erase(&config, dst) == false) {
       ok = false;
       break;
@@ -14265,6 +14208,7 @@ MG_IRAM static bool mg_frdm_write(void *addr, const void *buf, size_t len) {
   }
   MG_INFO(("Flash write %lu bytes @ %p: %s.", len, dst, ok ? "ok" : "fail"));
 fwxit:
+  if (sync) flash_sync(addr, len);
   if (!s_flash_irq_disabled) MG_ARM_ENABLE_IRQ();
   return ok;
 }
@@ -14318,18 +14262,22 @@ struct mg_flash *mg_flash = &s_mg_flash_frdm;
 
 
 
+
 #if MG_OTA == MG_OTA_STM32F
 
 static bool mg_stm32f_write(void *, const void *, size_t);
 static bool mg_stm32f_swap(void);
+static bool mg_stm32f_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32f = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASH_SIZE_REG
+    0,                    // Size, FLASH_SIZE_REG, set by init
     0,                    // Irregular sector size
     32,                   // Align, 256 bit
+    mg_flash_read_xip,
     mg_stm32f_write,
     mg_stm32f_swap,
+    mg_stm32f_init,
 };
 
 #define MG_FLASH_BASE 0x40023c00
@@ -14539,9 +14487,15 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
   *(volatile uint32_t *) 0xe000ed0cU = 0x5fa0004U;  // NVIC_SystemReset()
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32f_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
   size_t max;
-  s_mg_flash_stm32f.size = flash_size();
+  mg_stm32f_init(&s_mg_flash_stm32f);
 #ifdef __ZEPHYR__
   *((uint32_t *)0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *)0xE000ED94) == 0 ? "successful" : "failed"));
@@ -14573,18 +14527,22 @@ struct mg_flash *mg_flash = &s_mg_flash_stm32f;
 
 
 
+
 #if MG_OTA == MG_OTA_STM32H5 || MG_OTA == MG_OTA_STM32C5
 
 static bool mg_stm32h5_write(void *, const void *, size_t);
 static bool mg_stm32h5_swap(void);
+static bool mg_stm32h5_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32h5 = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASHSIZE_BASE
+    0,                    // Size, FLASHSIZE_BASE, set by init
     8 * 1024,             // Sector size, 8k
     16,                   // Align, 128 bit
+    mg_flash_read_xip,
     mg_stm32h5_write,
     mg_stm32h5_swap,
+    mg_stm32h5_init,
 };
 
 #define MG_FLASH_BASE 0x40022000          // Base address of the flash controller
@@ -14717,8 +14675,14 @@ static bool mg_stm32h5_write(void *addr, const void *buf, size_t len) {
   return ok;
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32h5_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
-  s_mg_flash_stm32h5.size = flash_size();
+  mg_stm32h5_init(&s_mg_flash_stm32h5);
 #ifdef __ZEPHYR__
   *((uint32_t *)0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *)0xE000ED94) == 0 ? "successful" : "failed"));
@@ -14746,6 +14710,7 @@ struct mg_flash *mg_flash = &s_mg_flash_stm32h5;
 
 
 
+
 #if MG_OTA == MG_OTA_STM32H7 || MG_OTA == MG_OTA_STM32H7_DUAL_CORE
 
 // - H723/735 RM 4.3.3: Note: The application can simultaneously request a read
@@ -14757,14 +14722,17 @@ struct mg_flash *mg_flash = &s_mg_flash_stm32h5;
 
 static bool mg_stm32h7_write(void *, const void *, size_t);
 static bool mg_stm32h7_swap(void);
+static bool mg_stm32h7_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32h7 = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASH_SIZE_REG
+    0,                    // Size, FLASH_SIZE_REG, set by init
     128 * 1024,           // Sector size, 128k
     32,                   // Align, 256 bit
+    mg_flash_read_xip,
     mg_stm32h7_write,
     mg_stm32h7_swap,
+    mg_stm32h7_init,
 };
 
 #define FLASH_BASE1 0x52002000  // Base address for bank1
@@ -14950,8 +14918,14 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
   *(volatile uint32_t *) 0xe000ed0cU = 0x5fa0004U;  // NVIC_SystemReset()
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32h7_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
-  s_mg_flash_stm32h7.size = flash_size();
+  mg_stm32h7_init(&s_mg_flash_stm32h7);
 #ifdef __ZEPHYR__
   *((uint32_t *) 0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *) 0xE000ED94) == 0 ? "ok" : "failed"));
@@ -16018,6 +15992,503 @@ void mg_sha384(uint8_t dst[48], uint8_t *data, size_t datasz) {
 }
 
 #ifdef MG_ENABLE_LINES
+#line 1 "src/snmp.c"
+#endif
+
+
+
+
+
+
+
+#ifndef MG_ENABLE_SNMP_V1
+#define MG_ENABLE_SNMP_V1 0
+#endif
+#ifndef MG_ENABLE_SNMP_SET
+#define MG_ENABLE_SNMP_SET 0
+#endif
+#ifndef MG_SNMP_COMMUNITY
+#define MG_SNMP_COMMUNITY ""  // Read-only community
+#endif
+#ifndef MG_SNMP_WRITE_COMMUNITY
+#define MG_SNMP_WRITE_COMMUNITY ""  // Read-write community, requires SET
+#endif
+
+#define MGI_SNMP_MAX 1400  // Maximum reply size, fits in one Ethernet frame
+
+// Agent state for one event. The handler sees only the public part
+struct snmp_msg {
+  struct mg_snmp_message m;  // Public part, passed as ev_data. Must be first
+  struct mg_iobuf *buf;      // GET: answer string. NULL for SET
+  char oid[64];              // Answer OID, set by mg_snmp_reply()
+  enum mg_snmp_type type;    // Answer type, MG_SNMP_NONE if no answer
+  // TODO(): Current public API can't propagate formatting errors
+  bool failed;              // GET string formatting failed
+  int64_t num;               // Answer number
+};
+
+static bool asn1_get_tlv(const uint8_t **p, const uint8_t *end, uint8_t tag,
+                         const uint8_t **v, size_t *n);
+static size_t asn1_put_int(uint8_t buf[10], uint8_t tag, int64_t v);
+static bool asn1_get_oid_arc(const uint8_t **p, const uint8_t *end,
+                             uint64_t *arc, uint64_t *first);
+static size_t asn1_put_oid_arc(uint8_t *buf, uint64_t arc,
+                               const uint64_t *first);
+
+static bool snmp_add(struct mg_iobuf *io, const void *buf, size_t len) {
+  return len <= MGI_SNMP_MAX - io->len &&
+         (len == 0 || mg_iobuf_add(io, io->len, buf, len) == len);
+}
+
+// Sets the 2-byte length of each element started at offsets ofs[0..n) with a
+// 4-byte header {tag, 0x82, 0, 0}, ending at the end of io
+// snmp_var(), snmp_encode(), and snmp_version_encode() check header writes.
+static void snmp_len(struct mg_iobuf *io, const size_t *ofs, size_t n) {
+  while (n-- > 0) {
+    size_t len = io->len - ofs[n] - 4;
+    io->buf[ofs[n] + 2] = (uint8_t) (len >> 8);
+    io->buf[ofs[n] + 3] = (uint8_t) len;
+  }
+}
+
+// Converts a BER OID to dotted form in buf. Returns its length, or 0 on error
+static size_t snmp_oid(const uint8_t *p, size_t n, char *buf, size_t len) {
+  const uint8_t *end = p + n;
+  uint64_t first, arc;
+  size_t ofs;
+  if (!asn1_get_oid_arc(&p, end, &arc, &first) || arc > 0xffffffffUL) return 0;
+  ofs = mg_snprintf(buf, len, "%d.%lld", (int) first, (int64_t) arc);
+  while (p < end && ofs < len) {
+    if (!asn1_get_oid_arc(&p, end, &arc, NULL) || arc > 0xffffffffUL) return 0;
+    ofs += mg_snprintf(buf + ofs, len - ofs, ".%lld", (int64_t) arc);
+  }
+  return p == end && ofs < len ? ofs : 0;
+}
+
+// Appends a dotted OID s in BER form
+static bool snmp_add_oid(struct mg_iobuf *io, const char *s) {
+  uint8_t buf[80];
+  size_t i, n = 2;
+  uint32_t arc;
+  uint64_t first = 0;
+  // snmp_var() supplies at most 63 chars. BER fits in that length plus 2 bytes.
+  for (i = 0; *s != '\0'; i++) {
+    for (arc = 0; *s >= '0' && *s <= '9'; s++) {
+      arc = arc * 10 + (uint32_t) (*s - '0');
+    }
+    if (*s != '\0') s++;  // Skip the dot
+    if (i == 0) {
+      first = arc;
+      continue;
+    }
+    n += asn1_put_oid_arc(buf + n, arc, i == 1 ? &first : NULL);
+  }
+  buf[0] = 0x06, buf[1] = (uint8_t) (n - 2);
+  return snmp_add(io, buf, n);
+}
+
+int mg_snmp_cmp(const char *a, const char *b) {
+  for (;;) {
+    uint32_t x = 0, y = 0;
+    if (*a == '\0' || *b == '\0') return (*a != '\0') - (*b != '\0');
+    while (*a >= '0' && *a <= '9') x = x * 10 + (uint32_t) (*a++ - '0');
+    while (*b >= '0' && *b <= '9') y = y * 10 + (uint32_t) (*b++ - '0');
+    if (x != y) return x < y ? -1 : 1;
+    if (*a != '\0') a++;  // Skip the dot
+    if (*b != '\0') b++;
+  }
+}
+
+// TODO(): Return formatting errors to callers
+void mg_snmp_reply(struct mg_snmp_message *m, const char *oid,
+                   enum mg_snmp_type type, int64_t num, const char *fmt, ...) {
+  struct snmp_msg *s = (struct snmp_msg *) m;
+  size_t n = strlen(oid);
+  if (n >= sizeof(s->oid)) return;  // OID too long
+  memcpy(s->oid, oid, n + 1);
+  s->type = type, s->num = num;
+  if (s->buf == NULL) {
+    MG_DEBUG(("%s set", oid));  // SET confirmed
+    return;
+  }
+  s->buf->len = 0, s->failed = false;
+  if (type == MG_SNMP_STRING && fmt != NULL) {
+    size_t len;
+    va_list ap1, ap2;
+    va_start(ap1, fmt);
+    len = mg_vsnprintf(NULL, 0, fmt, &ap1);
+    va_end(ap1);
+    s->failed = len > MGI_SNMP_MAX ||
+                (len + 1 > s->buf->size && !mg_iobuf_resize(s->buf, len + 1));
+    if (s->failed) return;
+    va_start(ap2, fmt);
+    n = mg_vsnprintf((char *) s->buf->buf, len + 1, fmt, &ap2);
+    va_end(ap2);
+    s->failed = n > len;
+    if (s->failed) return;
+    s->buf->len = n;
+    MG_DEBUG(("%s%s%s %.*s", m->next ? m->oid : "", m->next ? " -> " : "", oid,
+              (int) s->buf->len, (char *) s->buf->buf));
+  } else {
+    MG_DEBUG(("%s%s%s %lld", m->next ? m->oid : "", m->next ? " -> " : "", oid,
+              num));
+  }
+}
+
+// Answers one variable. oid is a 64-byte buffer with the requested OID. For
+// GETNEXT, replaces it with the answer. Returns 1 for an encoded value, 0 for
+// an encoded missing value, or -1 if the caller must discard a partial binding.
+static int snmp_var(struct mg_connection *c, struct mg_iobuf *io,
+                     struct mg_iobuf *str, char *oid, bool next,
+                     uint8_t version) {
+  struct snmp_msg s;
+  size_t ofs[2];
+  int cmp;
+  bool found;
+  memset(&s, 0, sizeof(s));
+  s.m.oid = oid, s.m.next = next, s.buf = str;
+  mg_call(c, MG_EV_SNMP_GET, &s);
+  cmp = s.type == MG_SNMP_NONE ? -1 : mg_snmp_cmp(s.oid, oid);
+  found = next ? cmp > 0 : cmp == 0;  // GETNEXT must move forward
+  if (found && s.failed) return -1;
+  if (found) memcpy(oid, s.oid, sizeof(s.oid));
+  ofs[0] = io->len;
+  if (!snmp_add(io, "\x30\x82\x00\x00", 4) || !snmp_add_oid(io, oid)) return -1;
+  if (!found) {
+    // v1: NULL, the caller sets noSuchName. v2c: endOfMibView or noSuchObject
+    const char *v = version == 0 ? "\x05\x00" : next ? "\x82\x00" : "\x80\x00";
+    if (!snmp_add(io, v, 2)) return -1;
+  } else if (s.type == MG_SNMP_STRING) {
+    ofs[1] = io->len;
+    if (!snmp_add(io, "\x04\x82\x00\x00", 4) ||
+        !snmp_add(io, str->buf, str->len))
+      return -1;
+  } else {
+    uint8_t buf[10];
+    // TODO(): Check the signed or unsigned 32-bit range for the reply type.
+    size_t len = asn1_put_int(buf, (uint8_t) s.type, s.num);
+    if (!snmp_add(io, buf, len)) return -1;
+  }
+  snmp_len(io, ofs, found && s.type == MG_SNMP_STRING ? 2 : 1);
+  return found;
+}
+
+struct snmp_envelope {
+  struct mg_str community;
+  uint8_t version;
+  bool write;
+};
+
+struct snmp_req {
+  struct mg_str id, vars;
+  uint32_t nr, mr;  // GETBULK non-repeaters and max-repetitions
+  uint8_t pdu;
+};
+
+struct snmp_resp {
+  struct mg_iobuf io;
+  size_t err, bad;  // Error status and index
+};
+
+static bool snmp_version_decode(struct mg_str data, struct snmp_envelope *env,
+                                struct mg_str *body) {
+  const uint8_t *p = (const uint8_t *) data.buf, *end = p + data.len, *v;
+  size_t n;
+  if (!asn1_get_tlv(&p, end, 0x30, &v, &n) || p != end) return false;
+  p = v, end = v + n;
+  if (!asn1_get_tlv(&p, end, 0x02, &v, &n) || n != 1) return false;
+  env->version = v[0];
+  // TODO(): Verify the original v3 datagram before exposing the scoped PDU.
+  // Discovery and security Reports bypass snmp_process().
+  if (env->version != 1 && (!MG_ENABLE_SNMP_V1 || env->version != 0))
+    return false;
+  if (!asn1_get_tlv(&p, end, 0x04, &v, &n) || n == 0 || n > MGI_SNMP_MAX - 11)
+    return false;
+  env->community = mg_str_n((const char *) v, n);
+  env->write = MG_ENABLE_SNMP_SET &&
+               mg_strcmp(env->community, mg_str(MG_SNMP_WRITE_COMMUNITY)) == 0;
+  *body = mg_str_n((const char *) p, (size_t) (end - p));
+  return env->write ||
+         mg_strcmp(env->community, mg_str(MG_SNMP_COMMUNITY)) == 0;
+}
+
+static bool snmp_decode(struct mg_str body, uint8_t version,
+                        struct snmp_req *req) {
+  const uint8_t *p = (const uint8_t *) body.buf, *end = p + body.len, *v, *id;
+  size_t n;
+  uint8_t pdu = p < end ? p[0] : 0;  // GET, GETNEXT, SET, GETBULK
+  if (pdu != 0xa0 && pdu != 0xa1 && (pdu != 0xa3 || !MG_ENABLE_SNMP_SET) &&
+      (pdu != 0xa5 || !version))
+    return false;
+  if (!asn1_get_tlv(&p, end, pdu, &v, &n) || p != end) return false;
+  p = id = v, end = v + n;
+  if (!asn1_get_tlv(&p, end, 0x02, &v, &n) || n == 0 || n > 4) return false;
+  req->id = mg_str_n((const char *) id, (size_t) (p - id));
+  if (!asn1_get_tlv(&p, end, 0x02, &v, &n) || n == 0 || n > 4) return false;
+  if (!(v[0] & 0x80)) while (n-- > 0) req->nr = (req->nr << 8) | *v++;
+  if (!asn1_get_tlv(&p, end, 0x02, &v, &n) || n == 0 || n > 4) return false;
+  if (!(v[0] & 0x80)) while (n-- > 0) req->mr = (req->mr << 8) | *v++;
+  if (!asn1_get_tlv(&p, end, 0x30, &v, &n) || p != end) return false;
+  req->vars = mg_str_n((const char *) v, n), req->pdu = pdu;
+  return true;
+}
+
+#if MG_ENABLE_SNMP_SET
+static bool snmp_set(struct mg_connection *c, const struct snmp_envelope *env,
+                     struct mg_str vars, struct snmp_resp *resp, size_t room) {
+  const uint8_t *p = (const uint8_t *) vars.buf, *end = p + vars.len, *v, *val;
+  struct snmp_msg s;
+  char oid[sizeof(s.oid)];
+  size_t n, len;
+  bool v1 = env->version == 0;
+  if (vars.len > room) {  // RFC-3416 4.2.5
+    resp->err = 1;  // tooBig
+    return !v1;
+  }
+  if (!asn1_get_tlv(&p, end, 0x30, &v, &n)) return false;
+  if (p != end) {
+    // If multi-binding SET is added, reserve the reply, stage the writes,
+    // and roll back any changes if applying a binding fails.
+    resp->err = 5, resp->bad = 2;  // genErr, only one binding is supported
+    return snmp_add(&resp->io, vars.buf, vars.len);
+  }
+  end = v + n;
+  if (!asn1_get_tlv(&v, end, 0x06, &val, &len) ||
+      snmp_oid(val, len, oid, sizeof(oid)) == 0 || v == end)
+    return false;
+  memset(&s, 0, sizeof(s));
+  s.m.oid = oid, s.m.type = (enum mg_snmp_type) v[0];
+  if (!asn1_get_tlv(&v, end, (uint8_t) s.m.type, &val, &len) || v != end)
+    return false;
+  s.m.str = mg_str_n((const char *) val, len);
+  if (!snmp_add(&resp->io, vars.buf, vars.len)) return false;
+  if (!env->write) {
+    resp->err = v1 ? 2 : 17;  // noSuchName or notWritable
+  } else if (s.m.type != MG_SNMP_STRING) {
+    bool integer = s.m.type == MG_SNMP_INTEGER;
+    bool uns = s.m.type >= MG_SNMP_COUNTER && s.m.type <= MG_SNMP_TIMETICKS;
+    if ((!integer && !uns) || len == 0 || len > (integer ? 4U : 5U) ||
+        (!integer && ((val[0] & 0x80) || (len == 5 && val[0] != 0)))) {
+      resp->err = 5;  // genErr
+    } else {
+      s.m.num = val[0] & 0x80 ? -1 : 0;
+      while (len-- > 0) s.m.num = s.m.num * 256 + *val++;
+    }
+  }
+  if (resp->err == 0) {
+    mg_call(c, MG_EV_SNMP_SET, &s);
+    if (s.type == MG_SNMP_NONE || mg_snmp_cmp(s.oid, oid) != 0)
+      resp->err = v1 ? 2 : 17;  // noSuchName or notWritable
+  }
+  if (resp->err != 0) resp->bad = 1;
+  return true;
+}
+#endif
+
+// GET and GETNEXT are handled as GETBULK without repeaters
+static bool snmp_process(struct mg_connection *c,
+                         const struct snmp_envelope *env,
+                         const struct snmp_req *req, struct snmp_resp *resp,
+                         size_t room) {
+  struct mg_iobuf *io = &resp->io, str = {NULL, 0, 0, 32};
+  const uint8_t *p = (const uint8_t *) req->vars.buf, *end = p + req->vars.len;
+  const uint8_t *q, *v, *e, *o;
+  char *oids = NULL;  // Request OIDs, dotted, 64 bytes each
+  size_t i, n, on, nv = 0, nr;
+  uint32_t r, mr = req->mr;
+  uint8_t version = env->version, pdu = req->pdu;
+  bool ok = false;
+#if MG_ENABLE_SNMP_SET
+  if (pdu == 0xa3) return snmp_set(c, env, req->vars, resp, room);
+#endif
+
+  for (q = p; q < end; nv++) {
+    if (!asn1_get_tlv(&q, end, 0x30, &v, &n)) goto done;
+  }
+  if (nv > (size_t) -1 / 64) goto done;
+  if (nv > 0 && (oids = (char *) mg_calloc(nv, 64)) == NULL) goto done;
+  for (q = p, i = 0; i < nv; i++) {
+    if (!asn1_get_tlv(&q, end, 0x30, &v, &n)) goto done;
+    e = v + n;
+    if (!asn1_get_tlv(&v, e, 0x06, &o, &on)) goto done;
+    if (snmp_oid(o, on, oids + i * 64, 64) == 0) goto done;
+    if (v == e || !asn1_get_tlv(&v, e, v[0], &o, &on) || v != e) goto done;
+  }
+
+  nr = req->nr < nv ? (size_t) req->nr : nv;
+  if (pdu != 0xa5) nr = nv, mr = 0;
+  for (i = 0; i < nr; i++) {
+    int found = snmp_var(c, io, &str, oids + i * 64, pdu != 0xa0, version);
+    if (found < 0 || io->len > room) {
+      // TODO(): Keep the fitting prefix for GETBULK non-repeaters too.
+      io->len = 0, resp->err = 1, resp->bad = 0;  // tooBig
+      break;
+    }
+    if (found == 0 && version == 0 && resp->bad == 0)
+      resp->bad = i + 1, resp->err = 2;  // v1: noSuchName
+  }
+  for (r = 0; r < mr && resp->err == 0; r++) {
+    bool more = false;
+    for (i = nr; i < nv; i++) {
+      size_t len = io->len;
+      int found = snmp_var(c, io, &str, oids + i * 64, true, version);
+      if (found > 0) more = true;
+      if (found < 0 || io->len > room) {
+        io->len = len, more = false;  // Does not fit: drop it and stop
+        break;
+      }
+    }
+    if (!more) break;  // All repeaters are past the end of the MIB
+  }
+  ok = true;
+done:
+  if (oids != NULL) mg_free(oids);
+  mg_iobuf_free(&str);
+  return ok;
+}
+
+static bool snmp_encode(const struct snmp_req *req, struct snmp_resp *resp) {
+  uint8_t *hdr;
+  size_t n = 4 + req->id.len, ofs[] = {0, 0};
+  // Reserve space for the complete request ID TLV, including its BER length.
+  if (mg_iobuf_add(&resp->io, 0, NULL, n + 10) != n + 10) return false;
+  hdr = resp->io.buf;
+  hdr[0] = 0xa2, hdr[1] = 0x82;
+  memcpy(hdr + 4, req->id.buf, req->id.len);
+  memcpy(hdr + n, "\x02\x01\x00\x02\x01\x00\x30\x82\x00\x00", 10);
+  hdr[n + 2] = (uint8_t) resp->err;
+  hdr[n + 5] = (uint8_t) (resp->bad < 128 ? resp->bad : 0);
+  ofs[1] = n + 6;
+  snmp_len(&resp->io, ofs, 2);
+  return true;
+}
+
+static bool snmp_version_encode(const struct snmp_envelope *env,
+                                struct mg_iobuf *io) {
+  uint8_t hdr[11] = {0x30, 0x82, 0, 0, 0x02, 1, 0, 0x04, 0x82, 0, 0};
+  size_t len = env->community.len, ofs = 0;
+  // TODO(): For v3, protect the response using the context resolved on receive.
+  hdr[6] = env->version, hdr[9] = (uint8_t) (len >> 8), hdr[10] = (uint8_t) len;
+  if (mg_iobuf_add(io, 0, env->community.buf, len) != len ||
+      mg_iobuf_add(io, 0, hdr, sizeof(hdr)) != sizeof(hdr))
+    return false;
+  snmp_len(io, &ofs, 1);
+  return true;
+}
+
+static void snmp_cb(struct mg_connection *c, int ev, void *ev_data) {
+  struct snmp_envelope env;
+  struct snmp_req req;
+  struct snmp_resp resp;
+  struct mg_str body;
+  size_t head;
+  (void) ev_data;
+  if (ev != MG_EV_READ || c->recv.len == 0) return;
+  memset(&req, 0, sizeof(req));
+  memset(&resp, 0, sizeof(resp));
+  resp.io.align = 64;
+  if (snmp_version_decode(mg_str_n((char *) c->recv.buf, c->recv.len), &env,
+                          &body) &&
+      snmp_decode(body, env.version, &req)) {
+    head = 25 + env.community.len + req.id.len;  // Envelope and PDU headers
+    if (head <= MGI_SNMP_MAX &&
+        snmp_process(c, &env, &req, &resp, MGI_SNMP_MAX - head) &&
+        snmp_encode(&req, &resp) && snmp_version_encode(&env, &resp.io))
+      mg_send(c, resp.io.buf, resp.io.len);
+  }
+  mg_iobuf_free(&resp.io);
+  mg_iobuf_del(&c->recv, 0, c->recv.len);
+}
+
+struct mg_connection *mg_snmp_listen(struct mg_mgr *mgr, const char *url,
+                                     mg_event_handler_t fn, void *fn_data) {
+  struct mg_connection *c;
+  if (mg_str(MG_SNMP_COMMUNITY).len == 0 &&
+      (!MG_ENABLE_SNMP_SET || mg_str(MG_SNMP_WRITE_COMMUNITY).len == 0)) {
+    MG_ERROR(("SNMP community is not configured"));
+    return NULL;
+  }
+  c = mg_listen(mgr, url, fn, fn_data);
+  if (c != NULL) c->pfn = snmp_cb;
+  return c;
+}
+
+// Parses a BER element at *p with the given tag.
+// Sets *v and *n to its value and moves *p past it. Returns false on error
+// TODO(): Share the length decoder with mg_der_to_tlv() in tls_builtin.c
+// through asn1.[ch] once the shared API is defined.
+static bool asn1_get_tlv(const uint8_t **p, const uint8_t *end, uint8_t tag,
+                         const uint8_t **v, size_t *n) {
+  const uint8_t *s = *p, *value;
+  size_t size = (size_t) (end - s);
+  uint32_t len;
+  if (size < 2 || s[0] != tag || tag == 0 || (tag & 0x1f) == 0x1f) return false;
+  len = s[1];
+  value = s + 2;
+  if (len > 0x7f) {  // Long-form length, as in mg_der_to_tlv()
+    uint32_t i, nlen = len - 0x80;
+    if (nlen == 0 || nlen > 4 || size < (2 + nlen)) return false;
+    len = 0;
+    for (i = 0; i < nlen; i++) len = (len << 8) | s[2 + i];
+    value += nlen;
+  }
+  if (len > size - (size_t) (value - s)) return false;
+  *v = value, *n = (size_t) len, *p = value + *n;
+  return true;
+}
+
+// Encodes an integer TLV in minimal two's complement form
+static size_t asn1_put_int(uint8_t buf[10], uint8_t tag, int64_t v) {
+  uint64_t u = (uint64_t) v;
+  int s = 56, i = 2;
+  while (s > 0) {
+    uint8_t hi = (uint8_t) (u >> s), lo = (uint8_t) (u >> (s - 8));
+    if ((hi != 0 || (lo & 0x80)) && (hi != 0xff || !(lo & 0x80))) break;
+    s -= 8;  // Skip redundant leading byte
+  }
+  buf[0] = tag;
+  for (; s >= 0; s -= 8) buf[i++] = (uint8_t) (u >> s);
+  buf[1] = (uint8_t) (i - 2);
+  return (size_t) i;
+}
+
+// If first is supplied, read the folded first pair of arcs, X.690 8.19.
+static bool asn1_get_oid_arc(const uint8_t **p, const uint8_t *end,
+                             uint64_t *arc, uint64_t *first) {
+  const uint8_t *s = *p;
+  uint64_t v = 0;
+  if (s == end || *s == 0x80) return false;
+  while (s < end) {
+    uint8_t b = *s++;
+    if (v > (~(uint64_t) 0 >> 7)) return false;
+    v = (v << 7) | (b & 0x7f);
+    if (!(b & 0x80)) {
+      if (first != NULL) {
+        *first = v < 80 ? (unsigned) v / 40 : 2;
+        v -= *first * 40;
+      }
+      *arc = v, *p = s;
+      return true;
+    }
+  }
+  return false;
+}
+
+// If first is supplied, fold it with arc, X.690 8.19.
+// The caller supplies valid arcs and reserves space for the encoding.
+static size_t asn1_put_oid_arc(uint8_t *buf, uint64_t arc,
+                               const uint64_t *first) {
+  uint64_t v;
+  size_t i, n = 1;
+  if (first != NULL) arc += *first * 40;
+  for (v = arc; (v >>= 7) != 0;) n++;
+  for (i = n; i > 0; i--, arc >>= 7) {
+    buf[i - 1] = (uint8_t) ((arc & 0x7f) | (i == n ? 0 : 0x80));
+  }
+  return n;
+}
+
+#ifdef MG_ENABLE_LINES
 #line 1 "src/sntp.c"
 #endif
 
@@ -16412,9 +16883,18 @@ static long recv_raw(struct mg_connection *c, void *buf, size_t len) {
   long n = 0;
   if (c->is_udp) {
     union usa usa;
-    socklen_t slen = tousa(&c->rem, &usa);
+    socklen_t slen = sizeof(usa);
     n = recvfrom(FD(c), (char *) buf, len, 0, &usa.sa, &slen);
-    if (n > 0) tomgaddr(&usa, &c->rem, slen != sizeof(usa.sin));
+    if (n >= 0 && (c == c->mgr->dns4.c || c == c->mgr->dns6.c)) {
+      struct mg_addr rem;  // validate this comes from our DNS peer
+      if (n == 0) return MG_IO_WAIT;  // empty UDP is not DNS traffic
+      tomgaddr(&usa, &rem, usa.sa.sa_family == AF_INET6);
+      if (rem.is_ip6 != c->rem.is_ip6 || rem.port != c->rem.port ||
+          memcmp(rem.addr.ip, c->rem.addr.ip, rem.is_ip6 ? 16 : 4) != 0)
+        return MG_IO_WAIT;
+    } else if (n > 0) {
+      tomgaddr(&usa, &c->rem, usa.sa.sa_family == AF_INET6);
+    }
   } else {
     n = recv(FD(c), (char *) buf, len, MSG_NONBLOCKING);
   }
@@ -16446,7 +16926,7 @@ static void read_conn(struct mg_connection *c) {
   if (c->is_tls) {
     size_t rtls = c->rtls.len, pending = mg_tls_pending(c);
     long m = MG_IO_WAIT;
-    if (c->rtls.len < 16 * 1024 + 40) {  // TLS record, header, MAC, padding
+    if (rtls < 18437) {  // allow largest TLS record (1.2 RFC-5246 6.2.3 > 1.3)
       if (!ioalloc(c, &c->rtls)) return;
       n = recv_raw(c, (char *) &c->rtls.buf[c->rtls.len],
                    c->rtls.size - c->rtls.len);
@@ -16461,9 +16941,11 @@ static void read_conn(struct mg_connection *c) {
       m = mg_tls_recv(c, &c->recv.buf[c->recv.len], c->recv.size - c->recv.len);
     }
     if (n == MG_IO_ERR &&
-        (m == MG_IO_ERR || (c->rtls.len == 0 && mg_tls_pending(c) == 0) ||
-         (c->is_tls_hs && c->rtls.len == rtls &&
-          mg_tls_pending(c) == pending))) {
+        (m == MG_IO_ERR || (c->rtls.len == 0 && mg_tls_pending(c) == 0)
+#if MG_TLS == MG_TLS_BUILTIN
+         || (c->rtls.len == rtls && mg_tls_pending(c) == pending)
+#endif
+             )) {
       // Close only when we have fully drained both rtls and TLS buffers
       c->is_closing = 1;         // or there's nothing we can do about it.
       if (m < 0) m = MG_IO_ERR;  // but return last record data, see #3104
@@ -17231,6 +17713,67 @@ bool mg_str_to_num(struct mg_str str, int base, void *val, size_t val_len) {
 
 
 
+
+// The clock lives in mg_micros(), mg_millis() is derived from it. Either one
+// can be replaced, see MG_ENABLE_CUSTOM_MICROS and MG_ENABLE_CUSTOM_MILLIS
+#if MG_ENABLE_CUSTOM_MICROS == 0
+uint64_t mg_micros(void) {
+#if MG_ARCH == MG_ARCH_ESP32
+  return (uint64_t) esp_timer_get_time();
+#elif MG_ENABLE_FREERTOS
+  return (uint64_t) xTaskGetTickCount() * portTICK_PERIOD_MS * 1000;
+#elif MG_ARCH == MG_ARCH_THREADX
+  return (uint64_t) tx_time_get() *
+         (1000 /* MS per SEC */ / TX_TIMER_TICKS_PER_SECOND) * 1000;
+#elif MG_ARCH == MG_ARCH_TIRTOS
+  return (uint64_t) Clock_getTicks() * 1000;
+#elif MG_ARCH == MG_ARCH_ZEPHYR
+  return k_ticks_to_us_floor64((uint64_t) k_uptime_ticks());
+#elif MG_ARCH == MG_ARCH_CMSIS_RTOS1
+  return (uint64_t) rt_time_get() * 1000;
+#elif MG_ARCH == MG_ARCH_CMSIS_RTOS2
+  return (uint64_t) ((osKernelGetTickCount() * 1000) / osKernelGetTickFreq()) *
+         1000;
+#elif MG_ARCH == MG_ARCH_RTTHREAD
+  return (uint64_t) ((rt_tick_get() * 1000) / RT_TICK_PER_SECOND) * 1000;
+#elif MG_ARCH == MG_ARCH_WIN32
+  return (uint64_t) GetTickCount() * 1000;
+#elif MG_ARCH == MG_ARCH_PICOSDK
+  return time_us_64();
+#elif MG_ARCH == MG_ARCH_CUBE
+  return (uint64_t) HAL_GetTick() * 1000;
+#elif MG_ARCH == MG_ARCH_UNIX && defined(__APPLE__)
+  // Apple CLOCK_MONOTONIC_RAW is equivalent to CLOCK_BOOTTIME on linux
+  // Apple CLOCK_UPTIME_RAW is equivalent to CLOCK_MONOTONIC_RAW on linux
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+#elif MG_ARCH == MG_ARCH_UNIX
+  struct timespec ts = {0, 0};
+  // See #1615 - prefer monotonic clock
+#if defined(CLOCK_MONOTONIC_RAW)
+  // Raw hardware-based time that is not subject to NTP adjustment
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+#elif defined(CLOCK_MONOTONIC)
+  // Affected by the incremental adjustments performed by adjtime and NTP
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+  // Affected by discontinuous jumps in the system time and by the incremental
+  // adjustments performed by adjtime and NTP
+  clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+  return ((uint64_t) ts.tv_sec * 1000000 + (uint64_t) ts.tv_nsec / 1000);
+#elif defined(ARDUINO)
+  return (uint64_t) micros();
+#else
+  return (uint64_t) time(NULL) * 1000000;
+#endif
+}
+#endif
+
+#if MG_ENABLE_CUSTOM_MILLIS == 0
+uint64_t mg_millis(void) {
+  return mg_micros() / 1000;
+}
+#endif
 
 void mg_timer_init(struct mg_timer **head, struct mg_timer *t, uint64_t ms,
                    unsigned flags, void (*fn)(void *), void *arg) {
@@ -18427,6 +18970,7 @@ int mg_aes_gcm_decrypt(unsigned char *output, const unsigned char *input,
 
 
 
+
 #if MG_TLS == MG_TLS_BUILTIN
 
 #ifndef MG_MAX_TLSOID_DEPTH
@@ -18446,14 +18990,14 @@ static const uint8_t mg_secp256r1_oid[] = {
     0x3d, 0x03, 0x01, 0x07  // 1.2.840.10045.3.1.7 secp256r1
 };
 
-/* TLS 1.3 Record Content Type (RFC8446 B.1) */
+/* TLS 1.3 Record Content Type (RFC-8446 B.1) */
 #define MG_TLS_CHANGE_CIPHER 20
 #define MG_TLS_ALERT 21
 #define MG_TLS_HANDSHAKE 22
 #define MG_TLS_APP_DATA 23
 #define MG_TLS_HEARTBEAT 24
 
-/* TLS 1.3 Handshake Message Type (RFC8446 B.3) */
+/* TLS 1.3 Handshake Message Type (RFC-8446 B.3) */
 #define MG_TLS_CLIENT_HELLO 1
 #define MG_TLS_SERVER_HELLO 2
 #define MG_TLS_ENCRYPTED_EXTENSIONS 8
@@ -18465,7 +19009,7 @@ static const uint8_t mg_secp256r1_oid[] = {
 #define MG_TLS_RSA_USE_CRT 1  // CRT instead of naive RSA
 
 // handshake is re-entrant, so we need to keep track of its state state names
-// refer to RFC8446#A.1
+// refer to RFC-8446 A.1
 enum mg_tls_hs_state {
   // Client state machine:
   MG_TLS_STATE_CLIENT_START,        // Send ClientHello
@@ -18706,26 +19250,6 @@ static void mg_tls_drop_record(struct mg_connection *c) {
   mg_iobuf_del(rio, 0, n);
 }
 
-// Remove a single TLS message from decrypted buffer, remove the wrapping
-// record if it was the last message within a record
-static void mg_tls_drop_message(struct mg_connection *c) {
-  uint32_t len;
-  struct tls_data *tls = (struct tls_data *) c->tls;
-  unsigned char *recv_buf = &c->rtls.buf[tls->recv_offset];
-  if (tls->recv_len == 0) return;
-  len = MG_LOAD_BE24(recv_buf + 1) + TLS_MSGHDR_SIZE;
-  if (tls->recv_len < len) {
-    mg_error(c, "wrong size");
-    return;
-  }
-  mg_sha256_update(&tls->sha256, recv_buf, len);
-  tls->recv_offset += len;
-  tls->recv_len -= len;
-  if (tls->recv_len == 0) {
-    mg_tls_drop_record(c);
-  }
-}
-
 // TLS1.3 secret derivation based on the key label
 static void mg_tls_derive_secret(const char *label, uint8_t *key, size_t keysz,
                                  uint8_t *data, size_t datasz, uint8_t *hash,
@@ -18733,7 +19257,6 @@ static void mg_tls_derive_secret(const char *label, uint8_t *key, size_t keysz,
   size_t labelsz = strlen(label);
   uint8_t secret[32];
   uint8_t packed[256] = {0, (uint8_t) hashsz, (uint8_t) labelsz};
-  // TODO: assert lengths of label, key, data and hash
   if (labelsz > 0) memmove(packed + 3, label, labelsz);
   packed[3 + labelsz] = (uint8_t) datasz;
   if (datasz > 0) memmove(packed + labelsz + 4, data, datasz);
@@ -18929,8 +19452,13 @@ static bool mg_tls_encrypt(struct mg_connection *c, const uint8_t *msg,
   return true;
 }
 
-static void verbose_alert(uint8_t *buf) {
-  uint8_t level = buf[0], desc = buf[1];
+static bool handle_alert(struct mg_connection *c, uint8_t *buf, size_t len) {
+  uint8_t level, desc;
+  if (len != 2) {
+    mg_error(c, "malformed alert");
+    return false;
+  }
+  level = buf[0], desc = buf[1];
   MG_LOG(desc == 0 ? MG_LL_VERBOSE : MG_LL_INFO,  // close_notify is normal
          ("TLS ALERT received: level=%d, desc=%d (%s)", level, desc,
           desc == 0    ? "close_notify"
@@ -18945,6 +19473,11 @@ static void verbose_alert(uint8_t *buf) {
           : desc == 46 ? "certificate_unknown"
           : desc == 48 ? "unknown_ca"
                        : "unknown"));
+  return true;
+}
+
+static bool handle_alert_record(struct mg_connection *c, uint8_t *buf) {
+  return handle_alert(c, buf + 5, MG_LOAD_BE16(buf + 3));  // length is >= 5
 }
 
 // read an encrypted record, decrypt it in place
@@ -18974,11 +19507,7 @@ static int mg_tls_recv_record(struct mg_connection *c) {
     } else if (rio->buf[0] == MG_TLS_CHANGE_CIPHER) {  // skip CCS
       mg_tls_drop_record(c);
     } else if (rio->buf[0] == MG_TLS_ALERT) {  // Skip Alerts
-      if (rio->len >= 7) {
-        verbose_alert(&rio->buf[5]);
-      } else {
-        MG_INFO(("TLS ALERT packet received (short)"));
-      }
+      if (!handle_alert_record(c, rio->buf)) return -1;
       mg_tls_drop_record(c);
     } else {
       mg_error(c, "unexpected packet");
@@ -18987,7 +19516,7 @@ static int mg_tls_recv_record(struct mg_connection *c) {
   }
 
   msgsz = MG_LOAD_BE16(rio->buf + 3);
-  msg = rio->buf + 5;
+  msg = rio->buf + TLS_RECHDR_SIZE;
   if (msgsz < 17) {
     mg_error(c, "wrong size");
     return -1;
@@ -19034,10 +19563,12 @@ static int mg_tls_recv_record(struct mg_connection *c) {
   }
 #endif
 
+  c->is_client ? tls->enc.sseq++ : tls->enc.cseq++;
   r = msgsz - 16 - 1;
-  tls->content_type = msg[msgsz - 16 - 1];
+  while (r > 0 && msg[r] == 0) r--;  // Skip padding
+  tls->content_type = msg[r];
   if (tls->content_type == MG_TLS_ALERT) {  // Process Alerts
-    verbose_alert(msg);
+    if (!handle_alert(c, msg, (size_t) r)) return -1;
     if (msg[0] == 2) {
       mg_error(c, "TLS Fatal alert");
       return -1;
@@ -19045,11 +19576,48 @@ static int mg_tls_recv_record(struct mg_connection *c) {
       mg_tls_drop_record(c);
       return MG_IO_WAIT;
     }
+  } else if (tls->content_type != MG_TLS_HANDSHAKE &&
+             tls->content_type != MG_TLS_APP_DATA) {
+    mg_error(c, "unexpected content type");
+    return -1;
   }
   tls->recv_offset = (size_t) msg - (size_t) rio->buf;
-  tls->recv_len = (size_t) msgsz - 16 - 1;
-  c->is_client ? tls->enc.sseq++ : tls->enc.cseq++;
+  tls->recv_len = (size_t) r;
   return r;
+}
+
+// Did we decrypt a complete handshake message in the c->rtls buffer?
+static int mg_tls_recv_hs_message(struct mg_connection *c) {
+  struct tls_data *tls = (struct tls_data *) c->tls;
+  unsigned char *buf;
+  uint32_t len;
+  int r = mg_tls_recv_record(c);
+  if (r < 0) return r;
+  if (tls->content_type != MG_TLS_HANDSHAKE) {
+    mg_error(c, "unexpected content type");
+    return -1;
+  }
+  buf = &c->rtls.buf[tls->recv_offset];
+  if (tls->recv_len < TLS_MSGHDR_SIZE ||
+      (len = MG_LOAD_BE24(buf + 1) + TLS_MSGHDR_SIZE) > tls->recv_len) {
+    mg_error(c, "wrong size");
+    return -1;
+  }
+  return (int) len;
+}
+
+// Remove a single TLS message from our decrypted buffer, remove the wrapping
+// record if it was the last message within a record
+static void mg_tls_drop_message(struct mg_connection *c) {
+  struct tls_data *tls = (struct tls_data *) c->tls;
+  unsigned char *recv_buf = &c->rtls.buf[tls->recv_offset];
+  uint32_t len = MG_LOAD_BE24(recv_buf + 1) + TLS_MSGHDR_SIZE;
+  mg_sha256_update(&tls->sha256, recv_buf, len);
+  tls->recv_offset += len;
+  tls->recv_len -= len;
+  if (tls->recv_len == 0) {
+    mg_tls_drop_record(c);
+  }
 }
 
 // Hash the CertificateVerify content: SHA-256 into hash, and if hash384 is not
@@ -19178,8 +19746,8 @@ static bool mg_tls_server_send_hello(struct mg_connection *c) {
 
   // calculate P-256 keyshare and the shared secret
   pub[0] = 0x04;  // uncompressed point 0x04 || X || Y
-  if (!mg_p256_make_key(pub + 1, prv) ||
-      !mg_p256_shared_secret(tls->p256_peer, prv, tls->ecdhe_sec)) {
+  if (mg_p256_make_key(pub + 1, prv) == 0 ||
+      mg_p256_shared_secret(tls->p256_peer, prv, tls->ecdhe_sec) == 0) {
     mg_bzero(prv, sizeof(prv));
     mg_error(c, "bad key");
     return false;
@@ -19190,7 +19758,7 @@ static bool mg_tls_server_send_hello(struct mg_connection *c) {
   hello[0] = 0x02;  // server hello, tls 1.2
   MG_STORE_BE24(hello + 1, n - 4);
   hello[4] = 0x03, hello[5] = 0x03;
-  if (!mg_random(hello + 6, 32)) {  // server random, RFC 8446 4.1.3
+  if (!mg_random(hello + 6, 32)) {  // server random, RFC-8446 4.1.3
     mg_error(c, "RNG");
     return false;
   }
@@ -19224,14 +19792,14 @@ static bool mg_tls_server_send_hello(struct mg_connection *c) {
   return true;
 }
 
-// HelloRetryRequest random, SHA-256 of "HelloRetryRequest", RFC 8446 4.1.3
+// HelloRetryRequest random, SHA-256 of "HelloRetryRequest", RFC-8446 4.1.3
 static const uint8_t hrr_random[32] = {
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c,
     0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb,
     0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c};
 
 // put HelloRetryRequest record into wio buffer, asking for a P-256 key share.
-// Replace ClientHello in the transcript with message_hash, RFC 8446 4.4.1
+// Replace ClientHello in the transcript with message_hash, RFC-8446 4.4.1
 static bool mg_tls_server_send_hrr(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   struct mg_iobuf *wio = &tls->send;
@@ -19592,25 +20160,26 @@ static bool mg_tls_send_cert_verify(struct mg_connection *c, bool is_client) {
     // EC certificate verify packet
     uint8_t verify[82] = {0x0f, 0x00, 0x00, 0x00, 0x04, 0x03, 0x00, 0x00};
     size_t sigsz, verifysz = 0;
-    int adj1, adj2;
+    size_t n1, n2, z1, z2;
     uint8_t sig[64] = {0};
-    if (!mg_p256_sign(tls->ec_key, hash, sizeof(hash), sig)) {
+    uint8_t *p1 = sig, *p2 = sig + 32;
+    if (mg_p256_sign(tls->ec_key, hash, sizeof(hash), sig) != 1) {
       mg_error(c, "P-256 sign");
       return false;
     }
-    adj1 = sig[0] == 0 && !(sig[1] & 0x80) ? -1 : !!(sig[0] & 0x80);
-    adj2 = sig[32] == 0 && !(sig[33] & 0x80) ? -1 : !!(sig[32] & 0x80);
+    for (n1 = 32; n1 > 1 && p1[0] == 0 && !(p1[1] & 0x80); n1--) p1++;
+    for (n2 = 32; n2 > 1 && p2[0] == 0 && !(p2[1] & 0x80); n2--) p2++;
+    z1 = (p1[0] & 0x80) ? 1 : 0;
+    z2 = (p2[0] & 0x80) ? 1 : 0;
     verify[8] = 0x30;  // ASN.1 SEQUENCE
-    verify[9] = (uint8_t) (68 + adj1 + adj2);
+    verify[9] = (uint8_t) (4 + n1 + z1 + n2 + z2);
     verify[10] = 0x02;  // ASN.1 INTEGER
-    verify[11] = (uint8_t) (32 + adj1);
-    memmove(verify + (size_t) (12 + (adj1 > 0)), sig + (size_t) (adj1 < 0),
-            (size_t) (32 - (adj1 < 0)));
-    verify[12 + 32 + adj1] = 0x02;  // ASN.1 INTEGER
-    verify[13 + 32 + adj1] = (uint8_t) (32 + adj2);
-    memmove(verify + (size_t) (14 + 32 + adj1 + (adj2 > 0)),
-            sig + (size_t) (32 + (adj2 < 0)), (size_t) (32 - (adj2 < 0)));
-    sigsz = (size_t) (70 + adj1 + adj2);
+    verify[11] = (uint8_t) (n1 + z1);
+    memmove(verify + 12 + z1, p1, n1);
+    verify[12 + n1 + z1] = 0x02;  // ASN.1 INTEGER
+    verify[13 + n1 + z1] = (uint8_t) (n2 + z2);
+    memmove(verify + 14 + n1 + z1 + z2, p2, n2);
+    sigsz = 6 + n1 + z1 + n2 + z2;
     verifysz = 8U + sigsz;
     verify[3] = (uint8_t) (sigsz + 4);
     verify[7] = (uint8_t) sigsz;
@@ -19637,22 +20206,21 @@ static bool mg_tls_server_send_finish(struct mg_connection *c) {
 static int mg_tls_server_recv_finish(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  // we have to backup sha256 value to restore it later, since Finished record
-  // is exceptional and is not supposed to be added to the rolling hash
-  // calculation.
-  mg_sha256_ctx sha256 = tls->sha256;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  mg_sha256_ctx sha256;
+  int len = mg_tls_recv_hs_message(c);
+  if (len < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_FINISHED) {
-    mg_error(c, "expected Finish but got msg 0x%02x", recv_buf[0]);
+    mg_error(c, "expected Finished but got msg 0x%02x", recv_buf[0]);
     return -1;
   }
-  mg_tls_drop_message(c);
-
-  // restore hash
-  tls->sha256 = sha256;
+  if (len != 36 || tls->recv_len != 36) {  // must end at a record boundary;
+    mg_error(c, "wrong size");  // keys change afterwards. RFC-8446 5.1
+    return -1;
+  }
+  // we have to backup and restore the sha256 value, Finished is exceptional
+  // and is not supposed to be added to the rolling hash calculation.
+  sha256 = tls->sha256, mg_tls_drop_message(c), tls->sha256 = sha256;
   return 0;
 }
 
@@ -19726,7 +20294,7 @@ static bool mg_tls_client_send_hello(struct mg_connection *c) {
   }
 
   // calc+fill keyshare; X || Y, sent as an uncompressed point 0x04 || X || Y
-  if (!mg_p256_make_key(msg_client_hello + 95, tls->p256_cli)) {
+  if (mg_p256_make_key(msg_client_hello + 95, tls->p256_cli) == 0) {
     mg_error(c, "P-256 key");
     return false;
   }
@@ -19776,8 +20344,8 @@ static int mg_tls_client_recv_hello(struct mg_connection *c) {
     return MG_IO_WAIT;
   }
   if (rio->buf[0] != MG_TLS_HANDSHAKE || rio->len < 6 || rio->buf[5] != MG_TLS_SERVER_HELLO) {
-    if (rio->buf[0] == MG_TLS_ALERT && rio->len >= 7) {
-      verbose_alert(&rio->buf[5]);
+    if (rio->buf[0] == MG_TLS_ALERT) {
+      if (!handle_alert_record(c, rio->buf)) return -1;
       mg_error(c, "TLS error alert");
       return -1;
     }
@@ -19816,8 +20384,8 @@ static int mg_tls_client_recv_hello(struct mg_connection *c) {
       return -1;
     }
     if (key_exchange_len != 65 || key_exchange[0] != 0x04 ||
-        !mg_p256_shared_secret(key_exchange + 1, tls->p256_cli,
-                               tls->ecdhe_sec)) {  // Validates the point
+        mg_p256_shared_secret(key_exchange + 1, tls->p256_cli,
+                               tls->ecdhe_sec) == 0) {  // Validates the point
       mg_error(c, "bad key");
       return -1;
     }
@@ -19835,9 +20403,7 @@ fail:
 static int mg_tls_client_recv_ext(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  if (mg_tls_recv_hs_message(c) < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_ENCRYPTED_EXTENSIONS) {
     mg_error(c, "expected server extensions but got msg 0x%02x", recv_buf[0]);
@@ -19895,7 +20461,8 @@ static uint64_t asnt2t(uint8_t *v, uint8_t type) {
 }
 
 static int mg_tls_parse_cert_der(void *buf, size_t dersz,
-                                 struct mg_tls_cert *cert) {
+                                 struct mg_tls_cert *cert,
+                                 struct mg_der_tlv *opt) {
   uint8_t *tbs, *der = (uint8_t *) buf;
   size_t tbssz;
   struct mg_der_tlv root, tbs_cert, field, algo;  // pubkey, signature;
@@ -20035,6 +20602,7 @@ static int mg_tls_parse_cert_der(void *buf, size_t dersz,
     cert->pubkey = mg_str_n((char *) pki_key.value + 1, pki_key.len - 1);
   }
 
+  if (opt != NULL) *opt = tbs_cert;
   { // parse optional fields
     int r; // unique ids
     while ((r = mg_der_next(&tbs_cert, &field)) > 0 && field.type == 0xa1);
@@ -20090,24 +20658,38 @@ static int countdots(struct mg_str s) {
   return count;
 }
 
-static int mg_tls_verify_cert_san(const uint8_t *der, size_t dersz,
+static int mg_tls_verify_cert_san(struct mg_der_tlv opt,
                                   const char *server_name,
                                   struct mg_addr *ref_ip) {
-  struct mg_der_tlv root, field, name;
+  struct mg_der_tlv field, ext, entry, oid, name;
   int r;
-  bool is_addr = ref_ip != NULL;
-  if (mg_der_parse((uint8_t *) der, dersz, &root) < 0) {
-    MG_ERROR(("failed to parse certificate"));
+  bool is_addr = ref_ip != NULL, found = false;
+  while ((r = mg_der_next(&opt, &field)) > 0 && // skip optional unique ID
+         (field.type == 0x81 || field.type == 0x82));
+  if (r < 0) return -1;
+  if (r == 0) return 0;  // No extensions
+  if (field.type != 0xa3 || opt.len != 0 ||
+      mg_der_next(&field, &ext) <= 0 || ext.type != 0x30 || field.len != 0)
     return -1;
+  while ((r = mg_der_next(&ext, &entry)) > 0) {
+    if (entry.type != 0x30 || mg_der_next(&entry, &oid) <= 0 || oid.type != 0x06)
+      return -1; // sequence
+    if (oid.len == 3 && memcmp(oid.value, "\x55\x1d\x11", 3) == 0) {  // SAN
+      if (mg_der_next(&entry, &field) <= 0) return -1;
+      if (field.type == 0x01 &&   // Optional critical flag
+          (field.len != 1 || mg_der_next(&entry, &field) <= 0)) return -1;
+      if (field.type != 0x04 || entry.len != 0) return -1; // octet string
+      found = true;
+      break;
+    }
   }
-  if ((r = mg_der_find_oid(&root, (uint8_t *) "\x55\x1d\x11", 3, &field)) < 0) {
+  if (r < 0) {
     MG_ERROR(("failed to extract SAN"));
     return -1;
-  } else if (r == 0) {
-    return 0;   // No SAN
   }
+  if (!found) return 0;  // No SAN
   if (mg_der_parse(field.value, field.len, &field) < 0 || field.type != 0x30) {
-    MG_ERROR(("SAN is not a constructed object"));  // RFC 5280 4.2.1.6
+    MG_ERROR(("SAN is not a constructed object"));  // RFC-5280 4.2.1.6
     return -1;
   }
   while (mg_der_next(&field, &name) > 0) {
@@ -20198,14 +20780,14 @@ static bool mg_tls_verify_cert_signature(const struct mg_tls_cert *cert,
   }
 }
 
-static int mg_tls_verify_cert_cn(struct mg_der_tlv *subj, const char *host) {
+static bool mg_tls_verify_cert_cn(struct mg_der_tlv *subj, const char *host) {
   struct mg_der_tlv v;
-  int matched = 0;
+  bool matched = false;
   if (mg_der_find_oid(subj, (uint8_t *) "\x55\x04\x03", 3, &v) > 0) {
     struct mg_str hn, cn;
     MG_VERBOSE(("using CN: %.*s <-> %s", v.len, v.value, host));
     hn = mg_str(host), cn = mg_str_n((char *) v.value, v.len);
-    matched = (int) (countdots(hn) == countdots(cn) && mg_match(hn, cn, NULL));
+    matched = (countdots(hn) == countdots(cn) && mg_match(hn, cn, NULL));
   }
   return matched;
 }
@@ -20220,7 +20802,7 @@ static int tls_bundle_find(struct tls_data *tls, struct mg_der_tlv *name,
   tgt = mg_str_n((const char *) v.value, v.len);
   for (i = 0; i < tls->ca_bundle_len; i++, p++) {
     struct mg_str subj;
-    if (mg_tls_parse_cert_der(p->buf, p->len, cert) < 0 ||
+    if (mg_tls_parse_cert_der(p->buf, p->len, cert, NULL) < 0 ||
         mg_der_find_oid(&cert->subj, (uint8_t *) "\x55\x04\x03", 3, &v) <= 0) {
       MG_ERROR(("failed to parse certificate #%u in bundle", i + 1));
       continue; // skip this certificate but don't halt the process
@@ -20237,10 +20819,9 @@ bool mg_aton_(struct mg_str str, struct mg_addr *addr);
 static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
+  int len = mg_tls_recv_hs_message(c);
 
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  if (len < 0) return -1;
 
   recv_buf = &c->rtls.buf[tls->recv_offset];
 
@@ -20257,7 +20838,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
     return -1;
   }
 
-  if (tls->recv_len < 13) { // 8 + 3 + 2, chain len + cert len + ext len
+  if (len < 13) { // 8 + 3 + 2, chain len + cert len + ext len
     mg_error(c, "certificate list too short");
     return -1;
   }
@@ -20266,15 +20847,14 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
     // Normally, there are 2-3 certs in a chain (when is_client)
     struct mg_tls_cert certs[8];
     int certnum = 0;
-    uint32_t full_cert_chain_len = MG_LOAD_BE24(recv_buf + 1);
     uint32_t cert_chain_len = MG_LOAD_BE24(recv_buf + 5);
     uint8_t *p = recv_buf + 8;
-    uint8_t *endp = recv_buf + cert_chain_len + 8;
+    uint8_t *endp = recv_buf + len;
     bool found_ca = false;
     struct mg_tls_cert ca;
 
-    if (cert_chain_len != full_cert_chain_len - 4 || cert_chain_len > (tls->recv_len - 8)) {
-      MG_ERROR(("full chain length: %d, chain length: %d, msg length: %d", full_cert_chain_len, cert_chain_len, tls->recv_len));
+    if (cert_chain_len != (uint32_t) (len - 8)) {
+      MG_ERROR(("chain length: %d, msg length: %d", cert_chain_len, len));
       mg_error(c, "invalid certificate chain length");
       return -1;
     }
@@ -20283,7 +20863,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
     memset(&ca, 0, sizeof(ca));
 
     if (tls->ca_der.len > 0) { // single cert or server
-      if (mg_tls_parse_cert_der(tls->ca_der.buf, tls->ca_der.len, &ca) < 0) {
+      if (mg_tls_parse_cert_der(tls->ca_der.buf, tls->ca_der.len, &ca, NULL) < 0) {
         mg_error(c, "failed to parse CA certificate");
         return -1;
       }
@@ -20292,6 +20872,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
 
     while (p < endp) {
       struct mg_tls_cert *ci = &certs[certnum++];
+      struct mg_der_tlv opt;
       uint32_t certsz;
       uint16_t certext;
       uint8_t *cert = p + 3;
@@ -20312,7 +20893,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
         return -1;
       }
 
-      if (mg_tls_parse_cert_der(cert, certsz, ci) < 0) {
+      if (mg_tls_parse_cert_der(cert, certsz, ci, &opt) < 0) {
         // Servers may append certificates that are not part of the path, and
         // use algorithms we lack (RFC-8446 4.4.2). End the chain here: the
         // last good certificate must still verify against a trusted CA below
@@ -20332,11 +20913,11 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
           bool is_addr;
           int san;
           is_addr = mg_aton_(mg_str_s(tls->hostname), &addr);
-          san = mg_tls_verify_cert_san(cert, certsz, tls->hostname,
+          san = mg_tls_verify_cert_san(opt, tls->hostname,
                                        is_addr ? &addr : NULL);
-          if (san < 0 ||  // RFC 6125 6.4.4 allow legacy fallback to CN
-              (san == 0 && (is_addr || mg_tls_verify_cert_cn(
-                                           &ci->subj, tls->hostname) <= 0))) {
+          if (san < 0 ||  // RFC-6125 6.4.4 allow legacy fallback to CN
+              (san == 0 &&
+               (is_addr || !mg_tls_verify_cert_cn(&ci->subj, tls->hostname)))) {
             mg_error(c, "failed to verify host");
             return -1;
           }
@@ -20422,18 +21003,16 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
 static int mg_tls_recv_cert_verify(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  int len = mg_tls_recv_hs_message(c);
+  if (len < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_CERTIFICATE_VERIFY) {
     mg_error(c, "expected %s certificate verify but got msg 0x%02x",
              c->is_client ? "server" : "client", recv_buf[0]);
     return -1;
   }
-  if (tls->recv_len < 8) {
-    mg_error(c, "server certificate verify is too short: %d bytes",
-             tls->recv_len);
+  if (len < 8) {
+    mg_error(c, "server certificate verify is too short: %d bytes", len);
     return -1;
   }
 
@@ -20447,9 +21026,9 @@ static int mg_tls_recv_cert_verify(struct mg_connection *c) {
     uint16_t sigalg = MG_LOAD_BE16(recv_buf + 4);
     uint16_t siglen = MG_LOAD_BE16(recv_buf + 6);
     uint8_t *sigbuf = recv_buf + 8;
-    if (siglen > tls->recv_len - 8) {
+    if (siglen != len - 8) {
       mg_error(c, "invalid certverify signature length: %d, expected %d",
-               siglen, tls->recv_len - 8);
+               siglen, len - 8);
       return -1;
     }
     MG_VERBOSE(
@@ -20545,12 +21124,15 @@ static int mg_tls_recv_cert_verify(struct mg_connection *c) {
 static int mg_tls_client_recv_finish(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  int len = mg_tls_recv_hs_message(c);
+  if (len < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_FINISHED) {
-    mg_error(c, "expected server finished but got msg 0x%02x", recv_buf[0]);
+    mg_error(c, "expected Finished but got msg 0x%02x", recv_buf[0]);
+    return -1;
+  }
+  if (len != 36 || tls->recv_len != 36) {  // must end at a record boundary;
+    mg_error(c, "wrong size");  // keys change afterwards. RFC-8446 5.1
     return -1;
   }
   mg_tls_drop_message(c);
@@ -20769,7 +21351,7 @@ static int mg_rsa_parse_der_int(const uint8_t **p, const uint8_t *end,
   return 0;
 }
 
-// RFC 5915 ECPrivateKey ::= SEQUENCE {
+// RFC-5915 ECPrivateKey ::= SEQUENCE {
 //   version INTEGER { ecPrivkeyVer1(1) },
 //   privateKey OCTET STRING,
 //   parameters [0] ECParameters {{ NamedCurve }} OPTIONAL,
@@ -21172,8 +21754,8 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
       mg_error(c, "hostname too long");
       return;
     }
-    strncpy((char *) tls->hostname, opts->name.buf, sizeof(tls->hostname) - 1);
-    tls->hostname[opts->name.len] = 0;
+    memcpy(tls->hostname, opts->name.buf, opts->name.len);
+    tls->hostname[opts->name.len] = '\0';
   }
 
   // server CA certificate; parse PEM [bundle] or DER
@@ -21186,15 +21768,16 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
       tls->ca_bundle_der = all_certs;
       MG_VERBOSE(("%d-cert bundle", cert_count));
     } else if (cert_count > 0) {
-      tls->ca_der.buf = all_certs[0].buf;
-      tls->ca_der.len = all_certs[0].len;
+      int i;
+      tls->ca_der = all_certs[0];
+      for (i = 1; i < cert_count; i++) mg_free((void *) all_certs[i].buf);
       mg_free(all_certs);
-    } else { // parse again for a possible DER (or a truncated begin string)
+    } else {  // parse again for a possible DER (or a truncated begin string)
       if (mg_parse_pem(opts->ca, mg_str_s("CERTIFICATE"), &tls->ca_der) < 0) {
         mg_error(c, "Failed to load CA certificate");
         return;
       }
-    } // ca_bundle_len != 0 && ca_der.len = 0 => bundle
+    }  // ca_bundle_len != 0 && ca_der.len = 0 => bundle
     if (!c->is_client) tls->is_twoway = true;  // server + CA: two-way auth
   }
 
@@ -21213,8 +21796,7 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     int cert_count = mg_parse_pem_certs(opts->cert, &all_certs);
 
     if (cert_count > 0) {
-      tls->cert_der.buf = all_certs[0].buf;
-      tls->cert_der.len = all_certs[0].len;
+      tls->cert_der = all_certs[0];
       if (cert_count > 1) {
         tls->chain_len = (size_t) cert_count;
         tls->chain_der = all_certs;
@@ -21375,7 +21957,7 @@ long mg_tls_recv(struct mg_connection *c, void *buf, size_t len) {
   for (;;) {
     r = mg_tls_recv_record(c);
     if (r < 0) return r;
-    if (tls->content_type == MG_TLS_APP_DATA) break;
+    if (tls->content_type == MG_TLS_APP_DATA && tls->recv_len > 0) break;
     tls->recv_len = 0;
     mg_tls_drop_record(c);
   }
@@ -22955,7 +23537,11 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
   if (c->is_client && opts->name.buf != NULL && opts->name.len > 0 &&
       opts->name.buf[0] != '\0') {
     char *host = mg_mprintf("%.*s", opts->name.len, opts->name.buf);
-    mbedtls_ssl_set_hostname(&tls->ssl, host);
+    if (host == NULL || (rc = mbedtls_ssl_set_hostname(&tls->ssl, host)) != 0) {
+      mg_free(host);
+      mg_error(c, "host err %#x", -mg_tls_err(c, rc));
+      goto fail;
+    }
 #if !defined(MBEDTLS_VERSION_NUMBER) || MBEDTLS_VERSION_NUMBER < 0x03030000 || \
     MBEDTLS_VERSION_NUMBER >= 0x04000000
     // NOTE: MBEDTLS_SSL_VERIFY_OPTIONAL is not supported for TLS1.3 on client
@@ -23080,7 +23666,10 @@ long mg_tls_flush(struct mg_connection *c) {
 void mg_tls_ctx_init(struct mg_mgr *mgr) {
 #if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000 && \
     defined(MBEDTLS_PSA_CRYPTO_C)
-  psa_crypto_init();  // Initializes global PSA resources, no-op if already done
+  if (psa_crypto_init() != PSA_SUCCESS) {  // Initializes global PSA resources,
+    MG_ERROR(("PSA init failed"));         // no-op if already done
+    return;
+  }
 #endif
 #ifdef MBEDTLS_SSL_SESSION_TICKETS
   {
@@ -23157,24 +23746,26 @@ static int mg_tls_err(struct mg_connection *c, struct mg_tls *tls, int res) {
 }
 
 #if MG_TLS != MG_TLS_WOLFSSL
-static STACK_OF(X509_INFO) * load_ca_certs(struct mg_str ca) {
-  BIO *bio = BIO_new_mem_buf(ca.buf, (int) ca.len);
-  STACK_OF(X509_INFO) *certs =
-      bio ? PEM_X509_INFO_read_bio(bio, NULL, NULL, NULL) : NULL;
-  if (bio) BIO_free(bio);
-  return certs;
-}
-
-static bool add_ca_certs(SSL_CTX *ctx, STACK_OF(X509_INFO) * certs) {
+static bool load_ca_certs(SSL_CTX *ctx, struct mg_str ca) {
+  STACK_OF(X509_INFO) * certs;
+  X509_STORE *cert_store;
+  BIO *bio;
+  bool rc = true;
   int i;
-  X509_STORE *cert_store = SSL_CTX_get_cert_store(ctx);
-  if (cert_store == NULL) return false;
+  if ((cert_store = SSL_CTX_get_cert_store(ctx)) == NULL) return false;
+  if ((bio = BIO_new_mem_buf(ca.buf, (int) ca.len)) == NULL) return false;
+  certs = PEM_X509_INFO_read_bio(bio, NULL, NULL, NULL);
+  BIO_free(bio);
+  if (certs == NULL) return false;
   for (i = 0; i < sk_X509_INFO_num(certs); i++) {
     X509_INFO *cert_info = sk_X509_INFO_value(certs, i);
-    if (cert_info->x509 && !X509_STORE_add_cert(cert_store, cert_info->x509))
-      return false;
+    if (cert_info->x509 && !X509_STORE_add_cert(cert_store, cert_info->x509)) {
+      rc = false;
+      break;
+    }
   }
-  return true;
+  sk_X509_INFO_pop_free(certs, X509_INFO_free);
+  return rc;
 }
 #endif
 
@@ -23230,6 +23821,7 @@ static long mg_bio_ctrl(BIO *b, int cmd, long larg, void *pargs) {
 
 static int mg_bio_read(BIO *bio, char *buf, int len) {
   struct mg_connection *c = (struct mg_connection *) BIO_get_data(bio);
+  BIO_clear_retry_flags(bio);
   long res = mg_io_recv(c, buf, (size_t) len);
   // MG_DEBUG(("%p %d %ld", buf, len, res));
   len = res > 0 ? (int) res : -1;
@@ -23239,6 +23831,7 @@ static int mg_bio_read(BIO *bio, char *buf, int len) {
 
 static int mg_bio_write(BIO *bio, const char *buf, int len) {
   struct mg_connection *c = (struct mg_connection *) BIO_get_data(bio);
+  BIO_clear_retry_flags(bio);
   long res = mg_io_send(c, buf, (size_t) len);
   // MG_DEBUG(("%p %d %ld", buf, len, res));
   len = res > 0 ? (int) res : -1;
@@ -23349,9 +23942,7 @@ if (c->is_client && opts->name.buf != NULL && opts->name.len > 0 && opts->name.b
       goto fail;
     }
 #else
-    STACK_OF(X509_INFO) *certs = load_ca_certs(opts->ca);
-    rc = add_ca_certs(tls->ctx, certs);
-    sk_X509_INFO_pop_free(certs, X509_INFO_free);
+    rc = load_ca_certs(tls->ctx, opts->ca);
     if (!rc) {
       mg_error(c, "CA err");
       goto fail;
@@ -23385,23 +23976,29 @@ if (c->is_client && opts->name.buf != NULL && opts->name.len > 0 && opts->name.b
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
   if (tls->name != NULL) {
 #if MG_TLS != MG_TLS_WOLFSSL || LIBWOLFSSL_VERSION_HEX >= 0x05005002
-    SSL_set1_host(tls->ssl, tls->name);
+    rc = SSL_set1_host(tls->ssl, tls->name);
 #else
-    X509_VERIFY_PARAM_set1_host(SSL_get0_param(tls->ssl), tls->name, 0);
+    rc = X509_VERIFY_PARAM_set1_host(SSL_get0_param(tls->ssl), tls->name, 0);
 #endif
-    SSL_set_tlsext_host_name(tls->ssl, tls->name);
+    if (rc != 1 || SSL_set_tlsext_host_name(tls->ssl, tls->name) != 1) {
+      mg_error(c, "hostname setup failed");
+      goto fail;
+    }
   }
 #endif
 #if MG_TLS == MG_TLS_WOLFSSL
   tls->bm = BIO_meth_new(0, "bio_mg");
 #else
+  // TODO(): BIO_get_new_index() is limited and per connection, evaluate this
   tls->bm = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "bio_mg");
 #endif
-  BIO_meth_set_write(tls->bm, mg_bio_write);
-  BIO_meth_set_read(tls->bm, mg_bio_read);
-  BIO_meth_set_ctrl(tls->bm, mg_bio_ctrl);
-
-  bio = BIO_new(tls->bm);
+  if (tls->bm == NULL || BIO_meth_set_write(tls->bm, mg_bio_write) == 0 ||
+      BIO_meth_set_read(tls->bm, mg_bio_read) == 0 ||
+      BIO_meth_set_ctrl(tls->bm, mg_bio_ctrl) == 0 ||
+      (bio = BIO_new(tls->bm)) == NULL) {
+    mg_error(c, "BIO err");
+    goto fail;
+  }
   BIO_set_data(bio, c);
   SSL_set_bio(tls->ssl, bio, bio);
 
@@ -30396,56 +30993,6 @@ bool mg_path_is_sane(const struct mg_str path) {
   return true;
 }
 
-#if MG_ENABLE_CUSTOM_MILLIS
-#else
-uint64_t mg_millis(void) {
-#if MG_ARCH == MG_ARCH_ESP32 || MG_ENABLE_FREERTOS
-  return xTaskGetTickCount() * portTICK_PERIOD_MS;
-#elif MG_ARCH == MG_ARCH_THREADX
-  return tx_time_get() * (1000 /* MS per SEC */ / TX_TIMER_TICKS_PER_SECOND);
-#elif MG_ARCH == MG_ARCH_TIRTOS
-  return (uint64_t) Clock_getTicks();
-#elif MG_ARCH == MG_ARCH_ZEPHYR
-  return (uint64_t) k_uptime_get();
-#elif MG_ARCH == MG_ARCH_CMSIS_RTOS1
-  return (uint64_t) rt_time_get();
-#elif MG_ARCH == MG_ARCH_CMSIS_RTOS2
-  return (uint64_t) ((osKernelGetTickCount() * 1000) / osKernelGetTickFreq());
-#elif MG_ARCH == MG_ARCH_RTTHREAD
-  return (uint64_t) ((rt_tick_get() * 1000) / RT_TICK_PER_SECOND);
-#elif MG_ARCH == MG_ARCH_WIN32
-  return GetTickCount();
-#elif MG_ARCH == MG_ARCH_PICOSDK
-  return time_us_64() / 1000;
-#elif MG_ARCH == MG_ARCH_CUBE
-  return (uint64_t) HAL_GetTick();
-#elif MG_ARCH == MG_ARCH_UNIX && defined(__APPLE__)
-  // Apple CLOCK_MONOTONIC_RAW is equivalent to CLOCK_BOOTTIME on linux
-  // Apple CLOCK_UPTIME_RAW is equivalent to CLOCK_MONOTONIC_RAW on linux
-  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
-#elif MG_ARCH == MG_ARCH_UNIX
-  struct timespec ts = {0, 0};
-  // See #1615 - prefer monotonic clock
-#if defined(CLOCK_MONOTONIC_RAW)
-  // Raw hardware-based time that is not subject to NTP adjustment
-  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
-#elif defined(CLOCK_MONOTONIC)
-  // Affected by the incremental adjustments performed by adjtime and NTP
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-#else
-  // Affected by discontinuous jumps in the system time and by the incremental
-  // adjustments performed by adjtime and NTP
-  clock_gettime(CLOCK_REALTIME, &ts);
-#endif
-  return ((uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000);
-#elif defined(ARDUINO)
-  return (uint64_t) millis();
-#else
-  return (uint64_t) (time(NULL) * 1000);
-#endif
-}
-#endif
-
 // network format equates big endian order
 uint16_t mg_ntohs(uint16_t net) {
   return MG_LOAD_BE16(&net);
@@ -30605,7 +31152,7 @@ static size_t ws_process(uint8_t *buf, size_t len, struct ws_msg *msg,
       msg->header_len = 10 + mask_len;
     }
   }
-  if (msg->header_len + msg->data_len > len) return 0;
+  if (msg->header_len == 0 || msg->header_len + msg->data_len > len) return 0;
   if (mask_len > 0) {
     uint8_t *p = buf + msg->header_len, *m = p - mask_len;
     for (i = 0; i < msg->data_len; i++) p[i] ^= m[i & 3];
@@ -30667,22 +31214,19 @@ static bool mg_ws_client_handshake(struct mg_connection *c) {
   if (n < 0) {
     mg_error(c, "not http");  // Some just, not an HTTP request
   } else if (n > 0) {
-    if (n < 15 || memcmp(c->recv.buf + 9, "101", 3) != 0) {
+    struct mg_http_message hm;
+    if (n < 15 || memcmp(c->recv.buf + 9, "101", 3) != 0 ||
+        mg_http_parse((char *) c->recv.buf, c->recv.len, &hm) <= 0) {
       mg_error(c, "ws handshake error");
     } else {
-      struct mg_http_message hm;
-      if (mg_http_parse((char *) c->recv.buf, c->recv.len, &hm)) {
-        c->is_websocket = 1;
-        mg_call(c, MG_EV_WS_OPEN, &hm);
-      } else {
-        mg_error(c, "ws handshake error");
-      }
+      c->is_websocket = 1;
+      mg_call(c, MG_EV_WS_OPEN, &hm);
     }
     mg_iobuf_del(&c->recv, 0, (size_t) n);
   } else {
     return true;  // Request is not yet received, quit event handler
   }
-  return false;  // Continue event handler
+  return !c->is_websocket || c->is_closing;  // Continue event handler unless...
 }
 
 static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
@@ -30694,14 +31238,16 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
   if (ev == MG_EV_READ) {
     if (c->is_client && !c->is_websocket && mg_ws_client_handshake(c)) return;
 
-    while (ws_process(c->recv.buf + ofs, c->recv.len - ofs, &msg, &msk) > 0) {
+    while (!c->is_closing && !c->is_draining &&
+           ws_process(c->recv.buf + ofs, c->recv.len - ofs, &msg, &msk) > 0) {
       char *s = (char *) c->recv.buf + ofs + msg.header_len;
       struct mg_ws_message m;
       size_t len;
       uint8_t final, op;
-      if (msk == c->is_client) {
-        mg_error(c, c->is_client ? "masked WS server frame"
-                                 : "unmasked WS client frame");
+      if (msk == (bool) c->is_client || (msg.flags & 0x70)) {
+        mg_error(c, (msg.flags & 0x70) ? "invalid WS reserved bits"
+                    : c->is_client     ? "masked WS server frame"
+                                       : "unmasked WS client frame");
         return;
       }
       m.data.buf = s, m.data.len = msg.data_len, m.flags = msg.flags;
@@ -30710,6 +31256,10 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
       op = msg.flags & 15;
       // MG_VERBOSE ("fin %d op %d len %d [%.*s]", final, op,
       //                       (int) m.data.len, (int) m.data.len, m.data.buf));
+      if (op >= WEBSOCKET_OP_CLOSE && (!final || msg.data_len > 125)) {
+        mg_error(c, "invalid WS control frame");
+        return; 
+      }	 // RFC-6455 5.5: control frames must be final and at most 125 bytes
       if ((op == WEBSOCKET_OP_CONTINUE && ofs == 0) ||
           ((op == WEBSOCKET_OP_TEXT || op == WEBSOCKET_OP_BINARY) &&
            ofs != 0)) {
@@ -30740,9 +31290,9 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
           c->is_draining = 1;
           break;
         default:
-          // Per RFC6455, close conn when an unknown op is recvd
+          // Per RFC-6455, close conn when an unknown op is recvd
           mg_error(c, "unknown WS op %d", op);
-          break;
+          return;
       }
 
       // Handle fragmented frames: strip header, keep in c->recv
@@ -30837,6 +31387,8 @@ size_t mg_ws_wrap(struct mg_connection *c, size_t len, int op) {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/at_cmd.c"
 #endif
+
+
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ATCMD) && MG_ENABLE_DRIVER_ATCMD
@@ -30998,6 +31550,8 @@ static bool byte_unstuff(struct mg_tcpip_driver_atcmd_data *dd, uint8_t *p) {
 #endif
 // https://arm-software.github.io/CMSIS_5/Driver/html/index.html
 
+
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_CMSIS) && MG_ENABLE_DRIVER_CMSIS
 
 
@@ -31130,6 +31684,9 @@ static size_t cmsis_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
 #endif
 
 
+
+
+#include <stddef.h>
 
 #if MG_ENABLE_TCPIP &&                                          \
     ((defined(MG_ENABLE_DRIVER_CYW) && MG_ENABLE_DRIVER_CYW) || \
@@ -31352,7 +31909,7 @@ static size_t mg_cyw_tx(unsigned int ifc, void *data, size_t len) {
   uint16_t txlen = (uint16_t) (len + sizeof(*hdr));
   memset(txdata, 0, sizeof(*hdr));
   memcpy((uint8_t *) txdata + sizeof(*hdr), data, len);
-  // TODO(): hdr->bdc.priority = map IP to TOS if supporting QoS/ToS
+  // TODO(): hdr->bdc.priority = dscp >> 3;  // RFC-9435 5.1.1
   hdr->bdc.flags = 2 << 4;          // BDC version 2
   hdr->bdc.flags2 = (uint8_t) ifc;  // 0 -> STA, 1 -> AP
   // hdr->bdc.data_offset = 0; // actually zeroed above
@@ -32005,8 +32562,10 @@ static void cyw_update_hash_table(void) {
   // TODO(): read database, rebuild hash table
   uint32_t val = 0;
   val = 1;
+  uint8_t mac[sizeof(mcast_addr)]; // copy from const uint8_t* to uint8_t*
+  memcpy(mac, mcast_addr, sizeof(mac));
   cyw_ioctl_iovar_set2_(0, "mcast_list", (uint8_t *) &val, sizeof(val),
-                        (uint8_t *) mcast_addr, sizeof(mcast_addr));
+                        mac, sizeof(mac));
   mg_delayms(50);
 }
 
@@ -32308,7 +32867,7 @@ static bool cyw_spi_write(unsigned int f, uint32_t addr, void *data,
                           uint16_t len) {
   struct mg_tcpip_driver_cyw_data *d =
       (struct mg_tcpip_driver_cyw_data *) s_ifp->driver_data;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->bus;
+  struct mg_spi *s = (struct mg_spi *) d->bus;
   uint32_t hdr = CYW_SPID_WR | CYW_SPID_INC | CYW_SPID_FUNC(f) |
                  CYW_SPID_ADDR(addr) | CYW_SPID_LEN(len);  // gSPI header
   // TODO(scaprile): check spin in between and timeout values, return false
@@ -32338,7 +32897,7 @@ static void cyw_spi_read(unsigned int f, uint32_t addr, void *data,
                          uint16_t len) {
   struct mg_tcpip_driver_cyw_data *d =
       (struct mg_tcpip_driver_cyw_data *) s_ifp->driver_data;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->bus;
+  struct mg_spi *s = (struct mg_spi *) d->bus;
   uint32_t padding =
       f == CYW_SPID_FUNC_CHIP
           ? 4
@@ -32545,8 +33104,162 @@ bool mg_wifi_ap_stop(void) {
 #endif
 
 #ifdef MG_ENABLE_LINES
+#line 1 "src/drivers/esp32.c"
+#endif
+
+
+
+
+
+#if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ESP32) && MG_ENABLE_DRIVER_ESP32
+
+#if MG_RADIO != MG_RADIO_802154
+#error "MG_ENABLE_DRIVER_ESP32 supports MG_RADIO_802154 only"
+#endif
+
+#if MG_ARCH != MG_ARCH_ESP32
+#error "MG_ENABLE_DRIVER_ESP32 needs MG_ARCH_ESP32 (ESP-IDF)"
+#endif
+
+// ESP-IDF owns the PHY, coexistence and interrupts. Its callbacks run in
+// interrupt context and pass radio frames through a lock-free queue, read by
+// mgi_esp32_poll(). In both directions frame[0] is the PHR, the length
+// including FCS
+#include <esp_attr.h>
+#include <esp_ieee802154.h>
+#include <esp_timer.h>
+
+static struct mg_tcpip_if *s_esp32_ifp;
+static volatile bool s_esp32_txing, s_esp32_tx_done;
+static uint64_t s_esp32_txstart;  // Send start, us
+// Frame for the radio: PHR, the length including FCS, then the PSDU
+static uint8_t s_esp32_txframe[128] __attribute__((aligned(4)));
+
+// ESP-IDF only: it accepts a frame and may refuse it later, because of Wi-Fi
+// coexistence, a busy channel or an abort. Such a frame is sent again after
+// this pause, until MG_RADIO_TX_TIMEOUT_US. Without it, the mesh would count
+// the refused frame as sent
+#define MGI_ESP32_RETRY_US 200
+
+static volatile bool s_esp32_retry;         // A resend is pending
+static volatile uint32_t s_esp32_retry_at;  // When to resend, us
+
+// ESP-IDF's esp_ieee802154 driver calls the three functions below by name,
+// from interrupt context. They are global only for that reason, and IRAM_ATTR
+// keeps them in IRAM
+void IRAM_ATTR esp_ieee802154_receive_done(uint8_t *frame,
+                                           esp_ieee802154_frame_info_t *info) {
+  (void) info;
+  if (frame[0] > 2) mg_radio_rx_queue(s_esp32_ifp, frame + 1, frame[0] - 2U);
+  esp_ieee802154_receive_handle_done(frame);
+}
+
+void IRAM_ATTR esp_ieee802154_transmit_done(const uint8_t *frame,
+                                            const uint8_t *ack,
+                                            esp_ieee802154_frame_info_t *info) {
+  (void) frame, (void) info;
+  if (ack != NULL) esp_ieee802154_receive_handle_done(ack);
+  s_esp32_tx_done = true;
+}
+
+void IRAM_ATTR esp_ieee802154_transmit_failed(const uint8_t *frame,
+                                              esp_ieee802154_tx_error_t err) {
+  (void) frame;
+  if (err == ESP_IEEE802154_TX_ERR_COEXIST ||
+      err == ESP_IEEE802154_TX_ERR_CCA_BUSY ||
+      err == ESP_IEEE802154_TX_ERR_ABORT) {
+    s_esp32_retry_at = (uint32_t) esp_timer_get_time() + MGI_ESP32_RETRY_US;
+    s_esp32_retry = true;  // Set last: the poll reads it first
+  } else {
+    s_esp32_tx_done = true;
+  }
+}
+
+// rx_when_idle: the driver returns to receive after each transmission
+static bool mgi_esp32_radio_init(struct mg_tcpip_if *ifp, uint16_t addr) {
+  s_esp32_ifp = ifp;
+  if (esp_ieee802154_enable() == ESP_OK &&
+      esp_ieee802154_set_promiscuous(false) == ESP_OK &&
+      esp_ieee802154_set_coordinator(false) == ESP_OK &&
+      esp_ieee802154_set_rx_when_idle(true) == ESP_OK &&
+      esp_ieee802154_set_panid(MG_RADIO_NETWORK) == ESP_OK &&
+      esp_ieee802154_set_short_address(addr) == ESP_OK &&
+      esp_ieee802154_set_channel(MG_RADIO_CHANNEL) == ESP_OK &&
+      esp_ieee802154_set_txpower(0) == ESP_OK &&
+      esp_ieee802154_receive() == ESP_OK) {
+    return true;
+  }
+  MG_ERROR(("802.15.4 radio init failed"));
+  return false;
+}
+
+static bool mg_esp32_hw_tx(void) {
+  s_esp32_retry = false;
+  return esp_ieee802154_transmit(s_esp32_txframe, false) == ESP_OK;
+}
+
+static void mg_esp32_hw_abort(void) {
+  s_esp32_retry = false;
+  esp_ieee802154_receive();  // Stops the current operation
+}
+
+// Resend a refused frame when its pause is over. If the radio does not take
+// it, give up: the frame counts as done
+static void mg_esp32_hw_poll(void) {
+  uint32_t now;
+  if (!s_esp32_retry) return;
+  now = (uint32_t) esp_timer_get_time();
+  if ((int32_t) (now - s_esp32_retry_at) < 0) return;
+  s_esp32_retry = false;
+  if (esp_ieee802154_transmit(s_esp32_txframe, false) != ESP_OK) {
+    s_esp32_tx_done = true;
+  }
+}
+
+// Mesh radio transmit. The hardware adds the FCS
+static size_t mgi_esp32_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
+                                 size_t len) {
+  (void) ifp;
+  if (len > 125 || s_esp32_txing) return 0;
+  s_esp32_txframe[0] = (uint8_t) (len + 2);
+  memcpy(s_esp32_txframe + 1, buf, len);
+  s_esp32_tx_done = false;
+  s_esp32_txing = true, s_esp32_txstart = mg_micros();
+  if (!mg_esp32_hw_tx()) {
+    s_esp32_txing = false;
+    return 0;
+  }
+  return len;
+}
+
+static bool mgi_esp32_radio_poll(struct mg_tcpip_if *ifp) {
+  bool done = false;
+  (void) ifp;
+  mg_esp32_hw_poll();
+  if (s_esp32_txing && (s_esp32_tx_done || mg_micros() - s_esp32_txstart >
+                                               MG_RADIO_TX_TIMEOUT_US)) {
+    if (!s_esp32_tx_done) mg_esp32_hw_abort();
+    s_esp32_txing = false;
+    done = true;
+  }
+  return done;
+}
+
+static bool mgi_esp32_init(struct mg_tcpip_if *ifp) {
+  return mg_radio_init(ifp, mgi_esp32_radio_init, mgi_esp32_radio_poll,
+                       mgi_esp32_radio_tx);
+}
+
+struct mg_tcpip_driver mg_tcpip_driver_esp32 = {mgi_esp32_init, mg_radio_tx,
+                                                mg_radio_rx, mg_radio_poll};
+#endif
+
+#ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/imxrt.c"
 #endif
+
+
+
 
 
 #if MG_ENABLE_TCPIP && \
@@ -32650,6 +33363,7 @@ static bool mg_tcpip_driver_imxrt_init(struct mg_tcpip_if *ifp) {
   ENET->MSCR = (1 << 8) | ((cr & 0x3f) << 1);  // HOLDTIME 2 clks
   struct mg_phy phy = {enet_read_phy, enet_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_LEDS_ACTIVE_HIGH); // MAC clocks PHY  
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   // Select RMII mode, 100M, keep CRC, set max rx length, disable loop
   ENET->RCR = (1518 << 16) | MG_BIT(8) | MG_BIT(2);
   // ENET->RCR |= MG_BIT(3);     // Receive all
@@ -32778,8 +33492,129 @@ struct mg_tcpip_driver mg_tcpip_driver_imxrt = {mg_tcpip_driver_imxrt_init,
 
 
 
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_MCXW71) && \
     MG_ENABLE_DRIVER_MCXW71
+
+// TrustZone: code built for the secure state (-mcmse) uses the secure alias
+// of the radio registers, 0x5xxxxxxx. Otherwise, the non-secure alias
+#if defined(__ARM_FEATURE_CMSE) && (__ARM_FEATURE_CMSE & 2)
+#define MGI_RF_BASE 0x58A00000U
+#define MGI_PKT_RAM ((volatile uint8_t *) 0x58A08000)
+#else
+#define MGI_RF_BASE 0x48A00000U
+#define MGI_PKT_RAM ((volatile uint8_t *) 0x48A08000)
+#endif
+
+#define MGI_NVIC_ISER ((volatile uint32_t *) 0xE000E100)  // Enable IRQ
+#define MGI_NVIC_ICER ((volatile uint32_t *) 0xE000E180)  // Disable IRQ
+#if MG_RADIO == MG_RADIO_BLE
+#define MGI_IRQN 54  // RF_Generic_IRQn
+#else
+#define MGI_IRQN 53  // RF_802_15_4_IRQn
+#endif
+
+// Keep the IRQ handler out while we change the radio. The NVIC disable is
+// atomic, so register updates here and there do not race
+static void mg_mcxw71_lock(void) {
+  MGI_NVIC_ICER[MGI_IRQN / 32] = MG_BIT(MGI_IRQN % 32);
+  __asm volatile("dsb; isb" ::: "memory");
+}
+
+static struct mg_tcpip_if *s_mcxw71_ifp;
+static volatile bool s_mcxw71_txing, s_mcxw71_done;
+static uint64_t s_mcxw71_sendstart;
+
+#if MG_RADIO == MG_RADIO_BLE
+
+// GENFSK Bluetooth LE uncoded mode, RM Table 489. S0 + 8-bit length, then
+// our frame. The PHY supplies the preamble, whitening and 24-bit CRC.
+struct mg_genfsk {
+  volatile uint32_t IRQ_CTRL, EVENT_TMR, T1_CMP, T2_CMP, TIMESTAMP, XCVR_CTRL,
+      XCVR_STS, XCVR_CFG, CHANNEL_NUM0, TX_POWER, NTW_ADR_CTRL, NTW_ADR[4],
+      RX_WATERMARK, DSM_CTRL, PART_ID, SLOT_PRELOAD, SLOT_TIME, TURNAROUND_TIME,
+      ACKDELAY, RXDELAY, TXDELAY, PACKET_CFG, H0_CFG, H1_CFG, CRC_CFG,
+      LENGTH_ADJ, TIMESTAMP_RX_DONE, TIMESTAMP_TX_DONE, MULT_PKT_CTRL,
+      RPA_WL_STATUS, LENGTH_MAX, EVENT_TMR_LD, EVENT_TMR_ADD, ENH_FEATURE;
+  uint32_t reserved[21];
+  volatile uint32_t SEQ_STS;
+};
+#define MGI_GFSK ((struct mg_genfsk *) (MGI_RF_BASE + 0x2000))
+#define MGI_TX_PB MGI_PKT_RAM  // Access address, S0, length, frame; no CRC
+#define MGI_RX_PB (MGI_PKT_RAM + 0x1000)  // S0, length, frame, CRC; no AA
+#define MGI_RADIO_MAX 251
+#define MGI_GFSK_IRQ_EN (MG_BIT(26) | MG_BIT(16))  // Master + sequence end
+// BLE preamble starts with the access address's first bit; transmit LSBit
+// first.
+#define MGI_GFSK_CFG \
+  (MG_BIT(24) | (((MG_RADIO_NETWORK & 1U) ? 0x55U : 0xaaU) << 16) | (1U << 4))
+
+static void mg_mcxw71_abort(void) {
+  // NXP CONNRF-767: do not abort during TX warmup.
+  while (MGI_GFSK->SEQ_STS & MG_BIT(2)) (void) 0;
+  MGI_GFSK->XCVR_CTRL = 11;  // ABORT_ALL
+  while (MGI_GFSK->XCVR_CTRL & MG_BIT(31)) (void) 0;
+  MGI_GFSK->IRQ_CTRL = MGI_GFSK_IRQ_EN | 0xffffU;  // W1C status
+}
+
+static void mg_mcxw71_listen(void) {
+  MGI_GFSK->IRQ_CTRL = MGI_GFSK_IRQ_EN | 0xffffU;
+  MGI_GFSK->XCVR_CFG = MGI_GFSK_CFG;
+  MGI_GFSK->XCVR_CTRL = 5;  // RX_START_NOW
+  MGI_NVIC_ISER[MGI_IRQN / 32] = MG_BIT(MGI_IRQN % 32);
+}
+
+static void mg_mcxw71_go(void) {
+  mg_mcxw71_abort();
+  MGI_GFSK->XCVR_CFG = MGI_GFSK_CFG;  // ABORT disables packet processing
+  MGI_GFSK->XCVR_CTRL = 1;            // TX_START_NOW
+}
+
+void RF_Generic_IRQHandler(void);
+void RF_Generic_IRQHandler(void) {
+  uint32_t status = MGI_GFSK->IRQ_CTRL;
+  if (!(status & MG_BIT(0))) return;
+  mg_mcxw71_abort();
+  if (s_mcxw71_txing) {
+    s_mcxw71_txing = false;
+    s_mcxw71_done = true;
+  } else if ((status & (MG_BIT(2) | MG_BIT(10))) ==
+             (MG_BIT(2) | MG_BIT(10))) {  // RX and CRC valid
+    uint8_t frame[MGI_RADIO_MAX];
+    size_t i, n = MGI_RX_PB[1];
+    if (n > 0 && n <= sizeof(frame)) {
+      for (i = 0; i < n; i++) frame[i] = MGI_RX_PB[i + 2];
+      mg_radio_rx_queue(s_mcxw71_ifp, frame, n);
+    }
+  }
+  mg_mcxw71_listen();
+}
+
+static bool mgi_mcxw71_radio_init(struct mg_tcpip_if *ifp, uint16_t addr) {
+  s_mcxw71_ifp = ifp;
+  (void) addr;  // Frames are filtered by mg_radio_rx_queue()
+  MGI_GFSK->IRQ_CTRL = 0xffffU;
+  mg_mcxw71_abort();
+  // GENFSK channels are MHz above 2360; MG_RADIO_CHANNEL is a BLE data index.
+  MGI_GFSK->CHANNEL_NUM0 = MG_RADIO_CHANNEL < 11 ? 44 + 2 * MG_RADIO_CHANNEL
+                                                 : 46 + 2 * MG_RADIO_CHANNEL;
+  MGI_GFSK->TX_POWER = 0x3f;
+  MGI_GFSK->NTW_ADR_CTRL = 0x301;  // 32-bit access address, match address 0
+  MGI_GFSK->NTW_ADR[0] = MG_RADIO_NETWORK;
+  MGI_GFSK->PACKET_CFG = 0x000800c8;        // H0=8 bits, length=8, AA=4 bytes
+  MGI_GFSK->H0_CFG = MGI_GFSK->H1_CFG = 0;  // No header filtering
+  MGI_GFSK->LENGTH_ADJ = 3;  // Length excludes the three CRC bytes
+  MGI_GFSK->MULT_PKT_CTRL = 0;
+  MGI_GFSK->LENGTH_MAX = 16U << 16;       // 256 bytes; software caps at 251
+  MGI_GFSK->ENH_FEATURE = 9 | MG_BIT(6);  // BLE uncoded, alternate rate: 2M
+  MGI_GFSK->XCVR_CFG = MGI_GFSK_CFG;
+  mg_mcxw71_listen();
+  return true;
+}
+
+#else
+#define MGI_ZLL ((struct mg_zll *) (MGI_RF_BASE + 0x1000))
+#define MGI_RADIO_MAX 125
 
 // ZLL, 802.15.4 link layer. See MCXW71 reference manual and NXP
 // ieee_802_15_4 PHY sources: PhyPacketProcessor.c, PhyPlmeData.c, PhyISR.c
@@ -32795,16 +33630,6 @@ struct mg_zll {
       COEX_PRIORITY, ENHACK_CTRL0;
 };
 
-// TrustZone: code built for the secure state (-mcmse) uses the secure alias
-// of the radio registers, 0x5xxxxxxx. Otherwise, the non-secure alias
-#if defined(__ARM_FEATURE_CMSE) && (__ARM_FEATURE_CMSE & 2)
-#define MGI_ZLL ((struct mg_zll *) 0x58A01000)
-#define MGI_PKT_RAM ((volatile uint8_t *) 0x58A08000)
-#else
-#define MGI_ZLL ((struct mg_zll *) 0x48A01000)
-#define MGI_PKT_RAM ((volatile uint8_t *) 0x48A08000)
-#endif
-
 #define MGI_TX_PB MGI_PKT_RAM           // Length byte (incl. FCS), then frame
 #define MGI_RX_PB (MGI_PKT_RAM + 0x80)  // Received frame, no length byte
 
@@ -32817,9 +33642,6 @@ struct mg_zll {
 #define MGI_PHY_CTRL_ALL_IRQ_MASKS 0x8007ff00U  // Bits 8..18, 31: mask all IRQs
 #define MGI_PHY_CTRL_SEQMSK MG_BIT(8)           // Mask the sequence end IRQ
 #define MGI_PHY_CTRL_TRCV_MSK MG_BIT(31)        // Mask all transceiver IRQs
-#define MGI_IRQN 53                             // RF_802_15_4_IRQn
-#define MGI_NVIC_ISER ((volatile uint32_t *) 0xE000E100)  // Enable IRQ
-#define MGI_NVIC_ICER ((volatile uint32_t *) 0xE000E180)  // Disable IRQ
 #define MGI_SEQ_STATE_MASK 0x1fU
 #define MGI_SEQ_STATE_RX_WU 0x10U  // RX warm up
 #define MGI_SEQ_CTRL_NO_RX_RECYCLE MG_BIT(5)
@@ -32827,13 +33649,6 @@ struct mg_zll {
 
 // PHY_CTRL[XCVSEQ]
 enum { MGI_SEQ_IDLE = 0, MGI_SEQ_RX = 1, MGI_SEQ_TX = 2 };
-#define MGI_SEND_TIMEOUT_MS 60
-
-static struct mg_tcpip_if *s_mcxw71_ifp;
-static struct mg_queue s_mcxw71_rx;
-static char s_mcxw71_queue[2048];
-static volatile bool s_mcxw71_txing, s_mcxw71_done;
-static uint64_t s_mcxw71_sendstart;
 
 // Stop the current sequence, wait for the sequencer to go idle. See PhyAbort()
 static void mg_mcxw71_abort(void) {
@@ -32852,13 +33667,6 @@ static void mg_mcxw71_listen(void) {
   MGI_ZLL->PHY_CTRL |= MGI_SEQ_RX;
   MGI_ZLL->PHY_CTRL &= ~(MGI_PHY_CTRL_SEQMSK | MGI_PHY_CTRL_TRCV_MSK);
   MGI_NVIC_ISER[MGI_IRQN / 32] = MG_BIT(MGI_IRQN % 32);
-}
-
-// Keep the IRQ handler out while we change the radio. The NVIC disable is
-// atomic, so PHY_CTRL updates here and there do not race
-static void mg_mcxw71_lock(void) {
-  MGI_NVIC_ICER[MGI_IRQN / 32] = MG_BIT(MGI_IRQN % 32);
-  __asm volatile("dsb; isb" ::: "memory");
 }
 
 // Start the TX sequence for the loaded frame. Its end: see the IRQ handler
@@ -32886,30 +33694,49 @@ void RF_802_15_4_IRQHandler(void) {
       n = n >= 2 ? n - 2 : 0;
       if (n > 0 && n <= sizeof(frame)) {
         for (i = 0; i < n; i++) frame[i] = MGI_RX_PB[i];
-        {
-          char *dst;
-          if (mg_queue_book(&s_mcxw71_rx, &dst, n) >= n) {
-            memcpy(dst, frame, n);
-            mg_queue_add(&s_mcxw71_rx, n);
-          } else {
-            s_mcxw71_ifp->ndrop++;
-          }
-        }
+        mg_radio_rx_queue(s_mcxw71_ifp, frame, n);
       }
     }
     mg_mcxw71_listen();
   }
 }
 
+static bool mgi_mcxw71_radio_init(struct mg_tcpip_if *ifp, uint16_t addr) {
+  s_mcxw71_ifp = ifp;
+  MGI_ZLL->SEQ_CTRL_STS |= MGI_SEQ_CTRL_NO_RX_RECYCLE;
+  MGI_ZLL->PHY_CTRL = MGI_PHY_CTRL_ALL_IRQ_MASKS;
+  MGI_ZLL->IRQSTS = MGI_ZLL->IRQSTS;
+  MGI_ZLL->SAM_CTRL = 0;
+  MGI_ZLL->RX_FRAME_FILTER = MGI_FRAME_FILTER;
+  MGI_ZLL->CHANNEL_NUM0 = MG_RADIO_CHANNEL;
+  MGI_ZLL->MACSHORTADDRS0 = ((uint32_t) addr << 16) | MG_RADIO_NETWORK;
+  MGI_ZLL->PA_PWR = 0x3f;
+  mg_mcxw71_listen();
+  return true;
+}
+
+#endif
+
 static size_t mgi_mcxw71_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
                                   size_t len) {
   size_t i;
   (void) ifp;
-  if (len > 125 || s_mcxw71_txing) return 0;
+  if (len > MGI_RADIO_MAX || s_mcxw71_txing) return 0;
   mg_mcxw71_lock();
+#if MG_RADIO == MG_RADIO_BLE
+  if (MGI_GFSK->SEQ_STS & MG_BIT(11)) {  // Do not interrupt a received frame
+    MGI_NVIC_ISER[MGI_IRQN / 32] = MG_BIT(MGI_IRQN % 32);
+    return 0;
+  }
+  for (i = 0; i < 4; i++)
+    MGI_TX_PB[i] = (uint8_t) (MG_RADIO_NETWORK >> (8 * i));
+  MGI_TX_PB[4] = 0, MGI_TX_PB[5] = (uint8_t) len;
+  for (i = 0; i < len; i++) MGI_TX_PB[i + 6] = ((const uint8_t *) buf)[i];
+#else
   MGI_TX_PB[0] = (uint8_t) (len + 2);  // FCS is added by hardware
   for (i = 0; i < len; i++)
     MGI_TX_PB[i + 1] = ((const uint8_t *) buf)[i];  // 8-bit access only
+#endif
   s_mcxw71_done = false;
   s_mcxw71_txing = true;
   s_mcxw71_sendstart = mg_millis();
@@ -32918,48 +33745,11 @@ static size_t mgi_mcxw71_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
   return len;
 }
 
-static bool mgi_mcxw71_radio_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mcxw71_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  s_mcxw71_ifp = ifp;
-  MGI_ZLL->SEQ_CTRL_STS |= MGI_SEQ_CTRL_NO_RX_RECYCLE;
-  MGI_ZLL->PHY_CTRL = MGI_PHY_CTRL_ALL_IRQ_MASKS;
-  MGI_ZLL->IRQSTS = MGI_ZLL->IRQSTS;
-  MGI_ZLL->SAM_CTRL = 0;
-  MGI_ZLL->RX_FRAME_FILTER = MGI_FRAME_FILTER;
-  MGI_ZLL->CHANNEL_NUM0 = MG_802154_CHANNEL;
-  MGI_ZLL->MACSHORTADDRS0 =
-      ((uint32_t) node->radio_address << 16) | MG_802154_PAN_ID;
-  MGI_ZLL->PA_PWR = 0x3f;
-  mg_mcxw71_listen();
-  return true;
-}
-
-static size_t mgi_mcxw71_tx(const void *buf, size_t len,
-                            struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mcxw71_data *data = ifp->driver_data;
-  return data->mesh->strategy->tx(data->mesh, buf, len);
-}
-
-static size_t mgi_mcxw71_rx(void *buf, size_t cap, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mcxw71_data *data = ifp->driver_data;
-  size_t len = data->mesh->rx_len;
-  if (len > cap) return 0;
-  if (len != 0 && buf != ifp->recv_queue.buf)
-    memcpy(buf, ifp->recv_queue.buf, len);
-  data->mesh->rx_len = 0;
-  return len;
-}
-
-static bool mgi_mcxw71_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_driver_mcxw71_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  uint64_t now = mg_micros();
-  char *buf;
-  size_t len;
-  (void) s1;
+static bool mgi_mcxw71_radio_poll(struct mg_tcpip_if *ifp) {
+  bool done;
+  (void) ifp;
   if (s_mcxw71_txing &&
-      mg_millis() > s_mcxw71_sendstart + MGI_SEND_TIMEOUT_MS) {
+      mg_millis() > s_mcxw71_sendstart + MG_RADIO_TX_TIMEOUT_US / 1000) {
     mg_mcxw71_lock();
     if (s_mcxw71_txing) {
       mg_mcxw71_abort();
@@ -32970,45 +33760,18 @@ static bool mgi_mcxw71_poll(struct mg_tcpip_if *ifp, bool s1) {
       MGI_NVIC_ISER[MGI_IRQN / 32] = MG_BIT(MGI_IRQN % 32);
     }
   }
-  if (s_mcxw71_done) {
-    s_mcxw71_done = false;
-    node->tx_at = now + node->strategy->radio->ifs_us;
-  }
-  node->now = now;
-  while (node->rx_len == 0 && (len = mg_queue_next(&s_mcxw71_rx, &buf)) != 0) {
-    node->strategy->rx(node, buf, len);
-    mg_queue_del(&s_mcxw71_rx, len);
-  }
-  node->strategy->tick(node, now);
-  return node->joined;
+  done = s_mcxw71_done;
+  s_mcxw71_done = false;
+  return done;
 }
 
 static bool mgi_mcxw71_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mcxw71_data *data = ifp->driver_data;
-  const struct mg_mesh *strategy = data->strategy;
-  uint16_t address;
-  address =
-      (uint16_t) (2 + ((unsigned) ifp->mac[4] * 256 + ifp->mac[5]) % 65532u);
-  if (strategy == NULL) strategy = &mg_mesh_default;
-  data->mesh = calloc(1, sizeof(*data->mesh));
-  if (data->mesh == NULL) return false;
-  if (!strategy->init(data->mesh, ifp, NULL, address)) {
-    free(data->mesh);
-    data->mesh = NULL;
-    return false;
-  }
-  data->mesh->strategy = strategy;
-  data->mesh->tx = mgi_mcxw71_radio_tx;
-  mg_queue_init(&s_mcxw71_rx, s_mcxw71_queue, sizeof(s_mcxw71_queue));
-  if (mgi_mcxw71_radio_init(ifp)) return true;
-  strategy->free(data->mesh);
-  free(data->mesh);
-  data->mesh = NULL;
-  return false;
+  return mg_radio_init(ifp, mgi_mcxw71_radio_init, mgi_mcxw71_radio_poll,
+                       mgi_mcxw71_radio_tx);
 }
 
-struct mg_tcpip_driver mg_tcpip_driver_mcxw71 = {
-    mgi_mcxw71_init, mgi_mcxw71_tx, mgi_mcxw71_rx, mgi_mcxw71_poll};
+struct mg_tcpip_driver mg_tcpip_driver_mcxw71 = {mgi_mcxw71_init, mg_radio_tx,
+                                                 mg_radio_rx, mg_radio_poll};
 #endif
 
 #ifdef MG_ENABLE_LINES
@@ -33018,43 +33781,55 @@ struct mg_tcpip_driver mg_tcpip_driver_mcxw71 = {
 
 
 
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_MG24) && MG_ENABLE_DRIVER_MG24
 
 #include <rail.h>
+
+// A packet in the RAIL FIFOs: the radio header, then the frame
+#if MG_RADIO == MG_RADIO_BLE
+#include <rail_ble.h>
+#define MGI_MG24_HDR 2    // S0 byte, unused, then the frame length
+#define MGI_MG24_MAX 251  // Largest frame. RAIL adds and strips the CRC
+// RAIL channel: the RF channel, 2402 MHz + 2 MHz steps. Data channels 0-10
+// are RF channels 1-11, data channels 11-36 are RF channels 13-38
+#define MGI_MG24_CHANNEL \
+  (MG_RADIO_CHANNEL < 11 ? MG_RADIO_CHANNEL + 1 : MG_RADIO_CHANNEL + 2)
+#else
 #include <rail_ieee802154.h>
+#define MGI_MG24_HDR 1    // PHR: the frame length, FCS included
+#define MGI_MG24_MAX 125  // Largest frame, without the 2 byte FCS
+#define MGI_MG24_CHANNEL MG_RADIO_CHANNEL
+#endif
 
 // RAIL delivers raw frames and transmit completion from interrupt context.
-#define MG_MG24_TX_TIMEOUT_US 60000
 
 static struct mg_tcpip_if *s_mg24_ifp;
 static RAIL_Handle_t s_mg24_rail;
-static struct mg_queue s_mg24_rx;
-static char s_mg24_rxbuf[2048];
 static volatile bool s_mg24_txing, s_mg24_tx_done;
 static RAIL_Time_t s_mg24_txstart;  // Send start, us
 static uint8_t s_mg24_txfifo[256] __attribute__((aligned(4)));  // Power of 2
 
-// Copy a received PSDU, stripping the PHR and any stored FCS.
+// Copy a received frame, stripping the radio header and any stored CRC
 static void mg_mg24_rx_frame(RAIL_Handle_t h) {
+  static uint8_t f[MGI_MG24_HDR + MGI_MG24_MAX + 2];  // Interrupt use only
   RAIL_RxPacketInfo_t info;
-  uint8_t f[128];
   size_t n;
-  char *dst;
   if (RAIL_GetRxPacketInfo(h, RAIL_RX_PACKET_HANDLE_NEWEST, &info) ==
           RAIL_RX_PACKET_HANDLE_INVALID ||
       info.packetStatus != RAIL_RX_PACKET_READY_SUCCESS ||
-      info.packetBytes <= 1 || info.packetBytes > sizeof(f)) {
+      info.packetBytes <= MGI_MG24_HDR || info.packetBytes > sizeof(f)) {
     return;
   }
   RAIL_CopyRxPacket(f, &info);
+#if MG_RADIO == MG_RADIO_BLE
+  n = f[1];
+  if (n + MGI_MG24_HDR > (size_t) info.packetBytes) return;
+#else
   n = info.packetBytes - 1U;  // Strip PHR
   if (n == f[0]) n -= 2;      // FCS stored, strip it
-  if (mg_queue_book(&s_mg24_rx, &dst, n) >= n) {
-    memcpy(dst, f + 1, n);
-    mg_queue_add(&s_mg24_rx, n);
-  } else {
-    s_mg24_ifp->ndrop++;
-  }
+#endif
+  mg_radio_rx_queue(s_mg24_ifp, f + MGI_MG24_HDR, n);
 }
 
 // RAIL event callback, runs in interrupt context
@@ -33066,17 +33841,21 @@ static void mg_mg24_events(RAIL_Handle_t h, RAIL_Events_t events) {
   if (events & RAIL_EVENTS_TX_COMPLETION) s_mg24_tx_done = true;
 }
 
-// RAIL adds the FCS.
+// RAIL adds the CRC or FCS
 static size_t mgi_mg24_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
                                 size_t len) {
-  uint8_t phr = (uint8_t) (len + 2);  // FCS is added by hardware
+#if MG_RADIO == MG_RADIO_BLE
+  uint8_t hdr[MGI_MG24_HDR] = {0, (uint8_t) len};
+#else
+  uint8_t hdr[MGI_MG24_HDR] = {(uint8_t) (len + 2)};  // FCS added by hardware
+#endif
   (void) ifp;
-  if (len > 125 || s_mg24_txing) return 0;
-  RAIL_WriteTxFifo(s_mg24_rail, &phr, 1, true);  // Reset FIFO, write PHR
+  if (len > MGI_MG24_MAX || s_mg24_txing) return 0;
+  RAIL_WriteTxFifo(s_mg24_rail, hdr, sizeof(hdr), true);  // Reset, write hdr
   RAIL_WriteTxFifo(s_mg24_rail, (const uint8_t *) buf, (uint16_t) len, false);
   s_mg24_tx_done = false;
   s_mg24_txing = true, s_mg24_txstart = RAIL_GetTime();
-  if (RAIL_StartTx(s_mg24_rail, MG_802154_CHANNEL, RAIL_TX_OPTIONS_DEFAULT,
+  if (RAIL_StartTx(s_mg24_rail, MGI_MG24_CHANNEL, RAIL_TX_OPTIONS_DEFAULT,
                    NULL) != RAIL_STATUS_NO_ERROR) {
     s_mg24_txing = false;
     return 0;
@@ -33084,11 +33863,46 @@ static size_t mgi_mg24_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
   return len;
 }
 
-static bool mgi_mg24_radio_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mg24_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  RAIL_Config_t cfg = {0};
+#if MG_RADIO == MG_RADIO_BLE
+// Raw BLE 2 Mbit/s PHY, standard packet as in nrf52.c. The 100 us state
+// transitions fit within the mesh's 300 us gap between frames
+static bool mgi_mg24_protocol_init(uint16_t addr) {
+  RAIL_StateTiming_t timing = {0};
+  (void) addr;
+  timing.idleToRx = 100, timing.idleToTx = 100;
+  timing.rxToTx = 100, timing.txToRx = 100;
+  return RAIL_BLE_Init(s_mg24_rail) == RAIL_STATUS_NO_ERROR &&
+         RAIL_BLE_ConfigPhy2MbpsViterbi(s_mg24_rail) == RAIL_STATUS_NO_ERROR &&
+         RAIL_BLE_ConfigChannelRadioParams(s_mg24_rail, 0x555555,
+                                           MG_RADIO_NETWORK, MG_RADIO_CHANNEL,
+                                           false) == RAIL_STATUS_NO_ERROR &&
+         RAIL_SetStateTiming(s_mg24_rail, &timing) == RAIL_STATUS_NO_ERROR;
+}
+#else
+// IEEE 802.15.4 with hardware filtering by PAN ID and our short address
+static bool mgi_mg24_protocol_init(uint16_t addr) {
   RAIL_IEEE802154_Config_t cfg154 = {0};
+  RAIL_StateTransitions_t to_rx = {RAIL_RF_STATE_RX, RAIL_RF_STATE_RX};
+  cfg154.ackConfig.enable = false;
+  cfg154.ackConfig.ackTimeout = 864;
+  cfg154.ackConfig.rxTransitions = to_rx;
+  cfg154.ackConfig.txTransitions = to_rx;
+  cfg154.timings.idleToRx = 100, cfg154.timings.idleToTx = 100;
+  cfg154.timings.rxToTx = 192, cfg154.timings.txToRx = 182;
+  cfg154.framesMask = RAIL_IEEE802154_ACCEPT_STANDARD_FRAMES;
+  cfg154.promiscuousMode = false;
+  return RAIL_IEEE802154_Config2p4GHzRadio(s_mg24_rail) ==
+             RAIL_STATUS_NO_ERROR &&
+         RAIL_IEEE802154_Init(s_mg24_rail, &cfg154) == RAIL_STATUS_NO_ERROR &&
+         RAIL_IEEE802154_SetPanId(s_mg24_rail, MG_RADIO_NETWORK, 0) ==
+             RAIL_STATUS_NO_ERROR &&
+         RAIL_IEEE802154_SetShortAddress(s_mg24_rail, addr, 0) ==
+             RAIL_STATUS_NO_ERROR;
+}
+#endif
+
+static bool mgi_mg24_radio_init(struct mg_tcpip_if *ifp, uint16_t addr) {
+  RAIL_Config_t cfg = {0};
   RAIL_TxPowerConfig_t pwr;
   RAIL_StateTransitions_t to_rx = {RAIL_RF_STATE_RX, RAIL_RF_STATE_RX};
   RAIL_Events_t events = RAIL_EVENT_CAL_NEEDED | RAIL_EVENT_RX_PACKET_RECEIVED |
@@ -33098,25 +33912,12 @@ static bool mgi_mg24_radio_init(struct mg_tcpip_if *ifp) {
     MG_ERROR(("RAIL_Init failed"));
     return false;
   }
-  cfg154.ackConfig.enable = false;
-  cfg154.ackConfig.ackTimeout = 864;
-  cfg154.ackConfig.rxTransitions = to_rx;
-  cfg154.ackConfig.txTransitions = to_rx;
-  cfg154.timings.idleToRx = 100, cfg154.timings.idleToTx = 100;
-  cfg154.timings.rxToTx = 192, cfg154.timings.txToRx = 182;
-  cfg154.framesMask = RAIL_IEEE802154_ACCEPT_STANDARD_FRAMES;
-  cfg154.promiscuousMode = false;  // Filter by PAN ID and our short address
   pwr.mode = RAIL_TX_POWER_MODE_2P4GIG_HP, pwr.voltage = 3300;
   pwr.rampTime = 10;
   if (RAIL_ConfigCal(s_mg24_rail, RAIL_CAL_ALL) != RAIL_STATUS_NO_ERROR ||
       RAIL_ConfigEvents(s_mg24_rail, RAIL_EVENTS_ALL, events) !=
           RAIL_STATUS_NO_ERROR ||
-      RAIL_IEEE802154_Config2p4GHzRadio(s_mg24_rail) != RAIL_STATUS_NO_ERROR ||
-      RAIL_IEEE802154_Init(s_mg24_rail, &cfg154) != RAIL_STATUS_NO_ERROR ||
-      RAIL_IEEE802154_SetPanId(s_mg24_rail, MG_802154_PAN_ID, 0) !=
-          RAIL_STATUS_NO_ERROR ||
-      RAIL_IEEE802154_SetShortAddress(s_mg24_rail, node->radio_address, 0) !=
-          RAIL_STATUS_NO_ERROR ||
+      !mgi_mg24_protocol_init(addr) ||
       RAIL_SetTxTransitions(s_mg24_rail, &to_rx) != RAIL_STATUS_NO_ERROR ||
       RAIL_SetRxTransitions(s_mg24_rail, &to_rx) != RAIL_STATUS_NO_ERROR ||
       RAIL_ConfigTxPower(s_mg24_rail, &pwr) != RAIL_STATUS_NO_ERROR ||
@@ -33128,79 +33929,40 @@ static bool mgi_mg24_radio_init(struct mg_tcpip_if *ifp) {
     return false;
   }
   s_mg24_ifp = ifp;
-  return RAIL_StartRx(s_mg24_rail, MG_802154_CHANNEL, NULL) ==
+  return RAIL_StartRx(s_mg24_rail, MGI_MG24_CHANNEL, NULL) ==
          RAIL_STATUS_NO_ERROR;
 }
 
-static size_t mgi_mg24_tx(const void *buf, size_t len,
-                          struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mg24_data *data = ifp->driver_data;
-  return data->mesh->strategy->tx(data->mesh, buf, len);
-}
-
-static size_t mgi_mg24_rx(void *buf, size_t cap, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mg24_data *data = ifp->driver_data;
-  size_t len = data->mesh->rx_len;
-  if (len > cap) return 0;
-  if (len != 0 && buf != ifp->recv_queue.buf)
-    memcpy(buf, ifp->recv_queue.buf, len);
-  data->mesh->rx_len = 0;
-  return len;
-}
-
-static bool mgi_mg24_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_driver_mg24_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  uint64_t now = mg_micros();
-  char *buf;
-  size_t len;
-  (void) s1;
-  node->now = now;
+static bool mgi_mg24_radio_poll(struct mg_tcpip_if *ifp) {
+  bool done = false;
+  (void) ifp;
   if (s_mg24_txing && (s_mg24_tx_done || RAIL_GetTime() - s_mg24_txstart >
-                                             MG_MG24_TX_TIMEOUT_US)) {
+                                             MG_RADIO_TX_TIMEOUT_US)) {
     if (!s_mg24_tx_done) {
       RAIL_Idle(s_mg24_rail, RAIL_IDLE_ABORT, true);
-      RAIL_StartRx(s_mg24_rail, MG_802154_CHANNEL, NULL);
+      RAIL_StartRx(s_mg24_rail, MGI_MG24_CHANNEL, NULL);
     }
     s_mg24_txing = false;
-    node->tx_at = now + node->strategy->radio->ifs_us;
+    done = true;
   }
-  while (node->rx_len == 0 && (len = mg_queue_next(&s_mg24_rx, &buf)) != 0) {
-    node->strategy->rx(node, buf, len);
-    mg_queue_del(&s_mg24_rx, len);
-  }
-  node->strategy->tick(node, now);
-  return node->joined;
+  return done;
 }
+
 static bool mgi_mg24_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_mg24_data *data = ifp->driver_data;
-  const struct mg_mesh *strategy = data->strategy;
-  uint16_t address =
-      (uint16_t) (2 + ((unsigned) ifp->mac[4] * 256 + ifp->mac[5]) % 65532u);
-  if (strategy == NULL) strategy = &mg_mesh_default;
-  data->mesh = calloc(1, sizeof(*data->mesh));
-  if (data->mesh == NULL) return false;
-  if (!strategy->init(data->mesh, ifp, NULL, address)) {
-    free(data->mesh);
-    data->mesh = NULL;
-    return false;
-  }
-  data->mesh->strategy = strategy;
-  data->mesh->tx = mgi_mg24_radio_tx;
-  mg_queue_init(&s_mg24_rx, s_mg24_rxbuf, sizeof(s_mg24_rxbuf));
-  if (mgi_mg24_radio_init(ifp)) return true;
-  data->mesh->strategy->free(data->mesh);
-  free(data->mesh);
-  data->mesh = NULL;
-  return false;
+  return mg_radio_init(ifp, mgi_mg24_radio_init, mgi_mg24_radio_poll,
+                       mgi_mg24_radio_tx);
 }
-struct mg_tcpip_driver mg_tcpip_driver_mg24 = {mgi_mg24_init, mgi_mg24_tx,
-                                               mgi_mg24_rx, mgi_mg24_poll};
+
+struct mg_tcpip_driver mg_tcpip_driver_mg24 = {mgi_mg24_init, mg_radio_tx,
+                                               mg_radio_rx, mg_radio_poll};
 #endif
 
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/netc.c"
 #endif
+
+
+
 
 
 #if defined(MG_ENABLE_TCPIP) && MG_ENABLE_TCPIP && \
@@ -33442,7 +34204,8 @@ static bool mg_tcpip_driver_netc_init(struct mg_tcpip_if *ifp) {
   NETC_EMDIO_PCI->CMD |= MG_BIT(2) | MG_BIT(1);  // BUS_MASTER_EN, MEM_ACCESS
   NETC_EMDIO->EMDIO_CFG =
       ((mdc_cr & 0x1ffU) << 7) | MG_BIT(2);  // MDIO_CLK_DIV, MDIO_HOLD
-  mg_phy_init(&phy, d->phy_addr, 0);
+  mg_phy_init(&phy, d->phy_addr, MG_PHY_RGMII);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // Initialize ENETC1 PSI0 and port
   NETC_ENETC1_PCI->CMD |= MG_BIT(2) | MG_BIT(1);  // BUS_MASTER_EN, MEM_ACCESS
@@ -33677,14 +34440,29 @@ struct mg_tcpip_driver mg_tcpip_driver_netc = {mg_tcpip_driver_netc_init,
 
 
 
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_NRF52) && MG_ENABLE_DRIVER_NRF52
 #include <nrf.h>
 
+// A packet in RAM: the radio header, then the frame
+#if MG_RADIO == MG_RADIO_BLE
+#define MGI_NRF52_HDR 2    // S0 byte, unused, then the frame length
+#define MGI_NRF52_MAX 251  // Largest frame. The CRC is not in RAM
+#define MGI_NRF52_RXSTART EVENTS_ADDRESS  // A frame is being received
+#define MGI_NRF52_MHZ                                  \
+  (MG_RADIO_CHANNEL < 11 ? 2404 + 2 * MG_RADIO_CHANNEL \
+                         : 2406 + 2 * MG_RADIO_CHANNEL)
+#else
+#define MGI_NRF52_HDR 1    // PHR: the frame length, FCS included
+#define MGI_NRF52_MAX 125  // Largest frame, without the 2 byte FCS
+#define MGI_NRF52_RXSTART EVENTS_FRAMESTART  // A frame is being received
+#endif
+
+#define MGI_NRF52_IOLEN (MGI_NRF52_HDR + MGI_NRF52_MAX + 2)
+
 static struct mg_tcpip_if *s_nrf52_ifp;
-static struct mg_queue s_nrf52_rx;
-static char s_nrf52_queue[2048];
-static uint8_t s_nrf52_rxbuf[128] __attribute__((aligned(4)));
-static uint8_t s_nrf52_txbuf[128] __attribute__((aligned(4)));
+static uint8_t s_nrf52_rxbuf[MGI_NRF52_IOLEN] MG_8BYTE_ALIGNED;
+static uint8_t s_nrf52_txbuf[MGI_NRF52_IOLEN] MG_8BYTE_ALIGNED;
 static volatile bool s_nrf52_txing, s_nrf52_done;
 static uint64_t s_nrf52_started;
 
@@ -33692,10 +34470,11 @@ static void mgi_nrf52_listen(void) {
   NRF_RADIO->PACKETPTR = (uint32_t) s_nrf52_rxbuf;
   NRF_RADIO->SHORTS =
       RADIO_SHORTS_READY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk;
-  NRF_RADIO->EVENTS_FRAMESTART = 0;
+  NRF_RADIO->MGI_NRF52_RXSTART = 0;
   NRF_RADIO->EVENTS_END = 0;
   NRF_RADIO->TASKS_RXEN = 1;
 }
+
 static void mgi_nrf52_disable(void) {
   NRF_RADIO->SHORTS = 0;
   NRF_RADIO->EVENTS_DISABLED = 0;
@@ -33703,6 +34482,7 @@ static void mgi_nrf52_disable(void) {
   while (!NRF_RADIO->EVENTS_DISABLED) (void) 0;
   NRF_RADIO->EVENTS_DISABLED = 0;
 }
+
 void RADIO_IRQHandler(void);
 void RADIO_IRQHandler(void) {
   if (!NRF_RADIO->EVENTS_DISABLED) return;
@@ -33711,38 +34491,31 @@ void RADIO_IRQHandler(void) {
     s_nrf52_txing = false;
     s_nrf52_done = true;
   } else if (NRF_RADIO->CRCSTATUS) {
-    struct mg_tcpip_driver_nrf52_data *data = s_nrf52_ifp->driver_data;
-    struct mg_mesh_node *node = data->mesh;
+#if MG_RADIO == MG_RADIO_BLE
+    size_t len = s_nrf52_rxbuf[1];
+#else
     size_t len = s_nrf52_rxbuf[0] >= 2 ? s_nrf52_rxbuf[0] - 2U : 0;
-    uint8_t *frame = s_nrf52_rxbuf + 1;
-    uint16_t dst, src;
-    if (len <= 125 &&
-        mg_radio_802154.parse_hdr(&mg_radio_802154, frame, len, &dst, &src) !=
-            0 &&
-        (dst == 0xffffu || dst == node->radio_address)) {
-      char *dst;
-      if (mg_queue_book(&s_nrf52_rx, &dst, len) >= len) {
-        memcpy(dst, frame, len);
-        mg_queue_add(&s_nrf52_rx, len);
-      } else {
-        s_nrf52_ifp->ndrop++;
-      }
-    }
+#endif
+    mg_radio_rx_queue(s_nrf52_ifp, s_nrf52_rxbuf + MGI_NRF52_HDR, len);
   }
   mgi_nrf52_listen();
 }
 static size_t mgi_nrf52_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
                                  size_t len) {
   (void) ifp;
-  if (len > 125) return 0;
+  if (len > MGI_NRF52_MAX) return 0;
   NVIC_DisableIRQ(RADIO_IRQn);
-  if (s_nrf52_txing || NRF_RADIO->EVENTS_FRAMESTART) {
+  if (s_nrf52_txing || NRF_RADIO->MGI_NRF52_RXSTART) {
     NVIC_EnableIRQ(RADIO_IRQn);
     return 0;
   }
   mgi_nrf52_disable();
+#if MG_RADIO == MG_RADIO_BLE
+  s_nrf52_txbuf[0] = 0, s_nrf52_txbuf[1] = (uint8_t) len;
+#else
   s_nrf52_txbuf[0] = (uint8_t) (len + 2);
-  memcpy(s_nrf52_txbuf + 1, buf, len);
+#endif
+  memcpy(s_nrf52_txbuf + MGI_NRF52_HDR, buf, len);
   s_nrf52_done = false;
   s_nrf52_txing = true;
   s_nrf52_started = mg_micros();
@@ -33753,9 +34526,33 @@ static size_t mgi_nrf52_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
   NVIC_EnableIRQ(RADIO_IRQn);
   return len;
 }
-static bool mgi_nrf52_radio_init(struct mg_tcpip_if *ifp) {
+static bool mgi_nrf52_radio_init(struct mg_tcpip_if *ifp, uint16_t addr) {
   s_nrf52_ifp = ifp;
+  (void) addr;  // Frames are filtered by mg_radio_rx_queue()
   NRF_RADIO->POWER = 1;
+#if MG_RADIO == MG_RADIO_BLE
+  // Standard BLE packet: 2 byte preamble, access address, S0 byte, 8 bit
+  // length, payload, 24 bit CRC over everything after the access address,
+  // initial value 0x555555. Whitening seeded by the channel index
+  NRF_RADIO->MODE = RADIO_MODE_MODE_Ble_2Mbit;
+  NRF_RADIO->PCNF0 = (1UL << RADIO_PCNF0_S0LEN_Pos) |
+                     (8UL << RADIO_PCNF0_LFLEN_Pos) |
+                     (RADIO_PCNF0_PLEN_16bit << RADIO_PCNF0_PLEN_Pos);
+  NRF_RADIO->PCNF1 = ((uint32_t) MGI_NRF52_MAX << RADIO_PCNF1_MAXLEN_Pos) |
+                     (3UL << RADIO_PCNF1_BALEN_Pos) | RADIO_PCNF1_WHITEEN_Msk;
+  NRF_RADIO->BASE0 = (uint32_t) MG_RADIO_NETWORK << 8;
+  NRF_RADIO->PREFIX0 = ((uint32_t) MG_RADIO_NETWORK >> 24) & 0xff;
+  NRF_RADIO->TXADDRESS = 0;
+  NRF_RADIO->RXADDRESSES = 1;
+  NRF_RADIO->CRCCNF =
+      3 | (RADIO_CRCCNF_SKIPADDR_Skip << RADIO_CRCCNF_SKIPADDR_Pos);
+  NRF_RADIO->CRCPOLY = 0x65b;
+  NRF_RADIO->CRCINIT = 0x555555;
+  NRF_RADIO->DATAWHITEIV = MG_RADIO_CHANNEL;
+  NRF_RADIO->FREQUENCY = MGI_NRF52_MHZ - 2400;
+  NRF_RADIO->MODECNF0 = (RADIO_MODECNF0_DTX_Center << RADIO_MODECNF0_DTX_Pos) |
+                        RADIO_MODECNF0_RU_Fast;
+#else
   NRF_RADIO->MODE = RADIO_MODE_MODE_Ieee802154_250Kbit;
   NRF_RADIO->PCNF0 = (8UL << RADIO_PCNF0_LFLEN_Pos) |
                      (RADIO_PCNF0_PLEN_32bitZero << RADIO_PCNF0_PLEN_Pos) |
@@ -33767,44 +34564,26 @@ static bool mgi_nrf52_radio_init(struct mg_tcpip_if *ifp) {
   NRF_RADIO->MODECNF0 = (RADIO_MODECNF0_DTX_Center << RADIO_MODECNF0_DTX_Pos) |
                         RADIO_MODECNF0_RU_Fast;
   NRF_RADIO->SFD = 0xa7;
-  NRF_RADIO->FREQUENCY = 5 * (MG_802154_CHANNEL - 10);
-  NRF_RADIO->TXPOWER = RADIO_TXPOWER_TXPOWER_Pos8dBm;
+  NRF_RADIO->FREQUENCY = 5 * (MG_RADIO_CHANNEL - 10);
   // Correlator threshold 45 matches the RADIO reset value. A threshold of
   // 20 caused false busy detections and persistent L2 retries.
   NRF_RADIO->CCACTRL =
       (RADIO_CCACTRL_CCAMODE_CarrierMode << RADIO_CCACTRL_CCAMODE_Pos) |
       (2UL << RADIO_CCACTRL_CCACORRCNT_Pos) |
       (45UL << RADIO_CCACTRL_CCACORRTHRES_Pos);
+#endif
+  NRF_RADIO->TXPOWER = RADIO_TXPOWER_TXPOWER_Pos8dBm;
   NRF_RADIO->INTENSET = RADIO_INTENSET_DISABLED_Msk;
   NVIC_SetPriority(RADIO_IRQn, 0);
   NVIC_EnableIRQ(RADIO_IRQn);
   mgi_nrf52_listen();
   return true;
 }
-static size_t mgi_nrf52_tx(const void *buf, size_t len,
-                           struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_nrf52_data *data = ifp->driver_data;
-  return data->mesh->strategy->tx(data->mesh, buf, len);
-}
 
-static size_t mgi_nrf52_rx(void *buf, size_t cap, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_nrf52_data *data = ifp->driver_data;
-  size_t len = data->mesh->rx_len;
-  if (len > cap) return 0;
-  if (len != 0 && buf != ifp->recv_queue.buf)
-    memcpy(buf, ifp->recv_queue.buf, len);
-  data->mesh->rx_len = 0;
-  return len;
-}
-
-static bool mgi_nrf52_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_driver_nrf52_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  uint64_t now = mg_micros();
-  char *buf;
-  size_t len;
-  (void) s1;
-  if (s_nrf52_txing && mg_micros() - s_nrf52_started > 60000) {
+static bool mgi_nrf52_radio_poll(struct mg_tcpip_if *ifp) {
+  bool done;
+  (void) ifp;
+  if (s_nrf52_txing && mg_micros() - s_nrf52_started > MG_RADIO_TX_TIMEOUT_US) {
     NVIC_DisableIRQ(RADIO_IRQn);
     mgi_nrf52_disable();
     s_nrf52_txing = false;
@@ -33812,50 +34591,25 @@ static bool mgi_nrf52_poll(struct mg_tcpip_if *ifp, bool s1) {
     mgi_nrf52_listen();
     NVIC_EnableIRQ(RADIO_IRQn);
   }
-  if (s_nrf52_done) {
-    s_nrf52_done = false;
-    node->tx_at = now + node->strategy->radio->ifs_us;
-  }
-  node->now = now;
-  while (node->rx_len == 0 && (len = mg_queue_next(&s_nrf52_rx, &buf)) != 0) {
-    node->strategy->rx(node, buf, len);
-    mg_queue_del(&s_nrf52_rx, len);
-  }
-  node->strategy->tick(node, now);
-  return node->joined;
+  done = s_nrf52_done;
+  s_nrf52_done = false;
+  return done;
 }
 
 static bool mgi_nrf52_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_nrf52_data *data = ifp->driver_data;
-  const struct mg_mesh *strategy = data->strategy;
-  uint16_t address;
-  address =
-      (uint16_t) (2 + ((unsigned) ifp->mac[4] * 256 + ifp->mac[5]) % 65532u);
-  if (strategy == NULL) strategy = &mg_mesh_default;
-  data->mesh = calloc(1, sizeof(*data->mesh));
-  if (data->mesh == NULL) return false;
-  if (!strategy->init(data->mesh, ifp, NULL, address)) {
-    free(data->mesh);
-    data->mesh = NULL;
-    return false;
-  }
-  data->mesh->strategy = strategy;
-  data->mesh->tx = mgi_nrf52_radio_tx;
-  mg_queue_init(&s_nrf52_rx, s_nrf52_queue, sizeof(s_nrf52_queue));
-  if (mgi_nrf52_radio_init(ifp)) return true;
-  strategy->free(data->mesh);
-  free(data->mesh);
-  data->mesh = NULL;
-  return false;
+  return mg_radio_init(ifp, mgi_nrf52_radio_init, mgi_nrf52_radio_poll,
+                       mgi_nrf52_radio_tx);
 }
 
-struct mg_tcpip_driver mg_tcpip_driver_nrf52 = {mgi_nrf52_init, mgi_nrf52_tx,
-                                                mgi_nrf52_rx, mgi_nrf52_poll};
+struct mg_tcpip_driver mg_tcpip_driver_nrf52 = {mgi_nrf52_init, mg_radio_tx,
+                                                mg_radio_rx, mg_radio_poll};
 #endif
 
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/nxp_wifi.c"
 #endif
+
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_NXP_WIFI) && \
     MG_ENABLE_DRIVER_NXP_WIFI
 
@@ -33953,20 +34707,24 @@ bool __attribute__((weak)) mg_wifi_ap_stop(void) {
 #endif
 
 
-enum {                  // ID1  ID2
-  MG_PHY_KSZ8x = 0x22,  // 0022 156x - KSZ8081RNB, KSZ8091RNB
-  MG_PHY_DP83x = 0x2000,
-  MG_PHY_DP83867 = 0xa231,  // 2000 a231 - TI DP83867I
-  MG_PHY_DP83825 = 0xa140,  // 2000 a140 - TI DP83825I
-  MG_PHY_DP83848 = 0x5ca2,  // 2000 5ca2 - TI DP83848I
-  MG_PHY_LAN87x = 0x7,      // 0007 c0fx - LAN8720
-  MG_PHY_RTL82x = 0x1c,
-  MG_PHY_RTL8201 = 0xc816,  // 001c c816 - RTL8201F
-  MG_PHY_RTL8211 = 0xc916,  // 001c c916 - RTL8211F
-  MG_PHY_ICS1894x = 0x15,
+
+
+enum {                        // ID1  ID2
+  MG_PHY_KSZ8x = 0x22,        // 0022 156x - KSZ8081RNB, KSZ8091RNB
+  MG_PHY_DP83x = 0x2000,      //
+  MG_PHY_DP83867 = 0xa231,    // 2000 a231 - TI DP83867I
+  MG_PHY_DP83825 = 0xa140,    // 2000 a140 - TI DP83825I
+  MG_PHY_DP83848 = 0x5ca2,    // 2000 5ca2 - TI DP83848I
+  MG_PHY_LANxVSCx = 0x7,      // 0007 xxxx | cxxx: SMSC | 0xxx: Vitesse
+  MG_PHY_LAN87x = 0xc0f0,     // 0007 c0fx - LAN8720
+  MG_PHY_VSC8531 = 0x0572,    // 0007 0572 - VSC8531-02
+  MG_PHY_RTL82x = 0x1c,       //
+  MG_PHY_RTL8201 = 0xc816,    // 001c c816 - RTL8201F
+  MG_PHY_RTL8211 = 0xc916,    // 001c c916 - RTL8211F
+  MG_PHY_ICS1894x = 0x15,     //
   MG_PHY_ICS189432 = 0xf450,  // 0015 f450 - ICS1894
-  MG_PHY_YT85x = 0x4f51,
-  MG_PHY_YT8531 = 0xe91a  // 4f51 e91a - Motorcomm YT8531
+  MG_PHY_YT85x = 0x4f51,      //
+  MG_PHY_YT8531 = 0xe91a      // 4f51 e91a - Motorcomm YT8531
 };
 
 enum {
@@ -33985,45 +34743,44 @@ enum {
   MG_PHY_RTL8201_REG_RMSR = 16,   // in page 7
   MG_PHY_RTL8211_REG_PHYSR = 26,  // in page a43
   MG_PHY_ICS189432_REG_POLL = 17,
+  MG_PHY_VSC8531_REG_DACS = 28,
   MG_PHY_YT8531_REG_PHYSTS = 17,
   MG_PHY_YT8531_REG_EXT_ADDR = 30,
   MG_PHY_YT8531_REG_EXT_DATA = 31
 };
 
+// clang-format off
 static const char *mg_phy_id_to_str(uint16_t id1, uint16_t id2) {
   switch (id1) {
     case MG_PHY_DP83x:
       switch (id2) {
-        case MG_PHY_DP83867:
-          return "DP83867";
-        case MG_PHY_DP83848:
-          return "DP83848";
-        case MG_PHY_DP83825:
-          return "DP83825";
-        default:
-          return "DP83x";
+        case MG_PHY_DP83867: return "DP83867";
+        case MG_PHY_DP83848: return "DP83848";
+        case MG_PHY_DP83825: return "DP83825";
+        default: return "DP83x";
       }
-    case MG_PHY_KSZ8x:
-      return "KSZ8x";
-    case MG_PHY_LAN87x:
-      return "LAN87x";
+    case MG_PHY_KSZ8x: return "KSZ8x";
+    case MG_PHY_LANxVSCx:
+      switch (id2) {
+        case MG_PHY_VSC8531: return "VSC8531";
+        default:
+          if ((id2 & 0xFFF0) == MG_PHY_LAN87x) return "LAN87x";
+      }
+      break;
     case MG_PHY_RTL82x:
       switch (id2) {
-        case MG_PHY_RTL8201:
-          return "RTL8201";
-        case MG_PHY_RTL8211:
-          return "RTL8211";
-        default:
-          return "RTL82x";
+        case MG_PHY_RTL8201: return "RTL8201";
+        case MG_PHY_RTL8211: return "RTL8211";
+        default: return "RTL82x";
       }
-    case MG_PHY_ICS1894x:
-      return "ICS1894x";
+    case MG_PHY_ICS1894x: return "ICS1894x";
     case MG_PHY_YT85x:
       return id2 == MG_PHY_YT8531 ? "YT8531" : "YT85x";
-    default:
-      return "unknown";
+    default: break;
   }
+  return "unknown";
 }
+// clang-format on
 
 void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
   uint16_t id1, id2;
@@ -34035,29 +34792,29 @@ void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
   id2 = phy->read_reg(phy_addr, MG_PHY_REG_ID2);
   MG_INFO(("PHY ID: %#04x %#04x (%s)", id1, id2, mg_phy_id_to_str(id1, id2)));
 
-  if (id1 == MG_PHY_YT85x && id2 == MG_PHY_YT8531) {
-    uint16_t value;
-    // TODO (robertc2000): Autonegotiation remains disabled after PHY is reset
-    // We temporarily force enabling autoneg, until a workaround is found.
-    phy->write_reg(phy_addr, MG_PHY_REG_BCR, MG_BIT(12));
-    phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_ADDR, 0xa003);
-    value = phy->read_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA);
-    value &= (uint16_t) ~(MG_BIT(3) | MG_BIT(2) | MG_BIT(1) | MG_BIT(0));
-    phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA,
-                   (uint16_t) (value | MG_BIT(1)));  // TXDLY: 2 * 150 ps
-  }
-
-  if (id1 == MG_PHY_DP83x && id2 == MG_PHY_DP83867) {
-    phy->write_reg(phy_addr, 0x0d, 0x1f);  // write 0x10d to IO_MUX_CFG (0x0170)
-    phy->write_reg(phy_addr, 0x0e, 0x170);
-    phy->write_reg(phy_addr, 0x0d, 0x401f);
-    phy->write_reg(phy_addr, 0x0e, 0x10d);
-  }
-
-  if (config & MG_PHY_CLOCKS_MAC) {
+  if (config & MG_PHY_RGMII) {
+    if (id1 == MG_PHY_YT85x && id2 == MG_PHY_YT8531) {
+      // assume PHY has been hardware strapped properly
+#if 0
+      uint16_t value;
+      phy->write_reg(phy_addr, MG_PHY_REG_BCR, MG_BIT(12));
+      phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_ADDR, 0xa003);
+      value = phy->read_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA);
+      value &= (uint16_t) ~(MG_BIT(3) | MG_BIT(2) | MG_BIT(1) | MG_BIT(0));
+      phy->write_reg(phy_addr, MG_PHY_YT8531_REG_EXT_DATA,
+                     (uint16_t) (value | MG_BIT(1)));  // TXDLY: 2 * 150 ps
+#endif
+    } else if (id1 == MG_PHY_DP83x && id2 == MG_PHY_DP83867) {
+      phy->write_reg(phy_addr, 0x0d,
+                     0x1f);  // write 0x10d to IO_MUX_CFG (0x0170)
+      phy->write_reg(phy_addr, 0x0e, 0x170);
+      phy->write_reg(phy_addr, 0x0d, 0x401f);
+      phy->write_reg(phy_addr, 0x0e, 0x10d);
+    }
+  } else if (config & MG_PHY_CLOCKS_MAC) {  // RMII
     // Use PHY crystal oscillator (preserve defaults)
     // nothing to do
-  } else {  // MAC clocks PHY, PHY has no xtal
+  } else {  // RMII, MAC clocks PHY, PHY has no xtal.
     // Enable 50 MHz external ref clock at XI (preserve defaults)
     if (id1 == MG_PHY_DP83x && id2 != MG_PHY_DP83867 && id2 != MG_PHY_DP83848) {
       phy->write_reg(phy_addr, MG_PHY_DP83x_REG_RCSR, MG_BIT(7) | MG_BIT(0));
@@ -34070,7 +34827,7 @@ void mg_phy_init(struct mg_phy *phy, uint8_t phy_addr, uint8_t config) {
       // now do clock stuff
       phy->write_reg(phy_addr, MG_PHY_KSZ8x_REG_PC2R,
                      (uint16_t) (MG_BIT(15) | MG_BIT(8) | MG_BIT(7)));
-    } else if (id1 == MG_PHY_LAN87x) {
+    } else if (id1 == MG_PHY_LANxVSCx && (id2 & 0xFFF0) == MG_PHY_LAN87x) {
       // nothing to do
     } else if (id1 == MG_PHY_RTL82x && id2 == MG_PHY_RTL8201) {
       // assume PHY has been hardware strapped properly
@@ -34116,10 +34873,19 @@ bool mg_phy_up(struct mg_phy *phy, uint8_t phy_addr, bool *full_duplex,
       uint16_t pc1r = phy->read_reg(phy_addr, MG_PHY_KSZ8x_REG_PC1R);
       *full_duplex = pc1r & MG_BIT(2);
       *speed = (pc1r & 3) == 1 ? MG_PHY_SPEED_10M : MG_PHY_SPEED_100M;
-    } else if (id1 == MG_PHY_LAN87x) {
-      uint16_t scsr = phy->read_reg(phy_addr, MG_PHY_LAN87x_REG_SCSR);
-      *full_duplex = scsr & MG_BIT(4);
-      *speed = (scsr & MG_BIT(3)) ? MG_PHY_SPEED_100M : MG_PHY_SPEED_10M;
+    } else if (id1 == MG_PHY_LANxVSCx) {
+      uint16_t id2 = phy->read_reg(phy_addr, MG_PHY_REG_ID2);
+      if (id2 == MG_PHY_VSC8531) {
+        uint16_t dacs = phy->read_reg(phy_addr, MG_PHY_VSC8531_REG_DACS);
+        *full_duplex = dacs & MG_BIT(5);
+        *speed = (dacs & MG_BIT(4))   ? MG_PHY_SPEED_1000M
+                 : (dacs & MG_BIT(3)) ? MG_PHY_SPEED_100M
+                                      : MG_PHY_SPEED_10M;
+      } else {
+        uint16_t scsr = phy->read_reg(phy_addr, MG_PHY_LAN87x_REG_SCSR);
+        *full_duplex = scsr & MG_BIT(4);
+        *speed = (scsr & MG_BIT(3)) ? MG_PHY_SPEED_100M : MG_PHY_SPEED_10M;
+      }
     } else if (id1 == MG_PHY_RTL82x) {
       uint16_t id2 = phy->read_reg(phy_addr, MG_PHY_REG_ID2);
       if (id2 == MG_PHY_RTL8211) {
@@ -34157,8 +34923,11 @@ bool mg_phy_up(struct mg_phy *phy, uint8_t phy_addr, bool *full_duplex,
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/pico-w.c"
 #endif
+
+
 #if MG_ENABLE_TCPIP && MG_ARCH == MG_ARCH_PICOSDK && \
     defined(MG_ENABLE_DRIVER_PICO_W) && MG_ENABLE_DRIVER_PICO_W
+
 
 
 
@@ -34227,8 +34996,9 @@ static bool mg_tcpip_driver_pico_w_poll(struct mg_tcpip_if *ifp, bool s1) {
   }
   if (ifp->update_mac_hash_table) {
     // first call to _poll() is after _init(), so this is safe
-    cyw43_wifi_update_multicast_filter(&cyw43_state, (uint8_t *) mcast_addr,
-                                       true);
+    uint8_t mac[sizeof(mcast_addr)]; // copy from const uint8_t* to uint8_t*
+    memcpy(mac, mcast_addr, sizeof(mac));
+    cyw43_wifi_update_multicast_filter(&cyw43_state, mac, true);
     ifp->update_mac_hash_table = false;
   }
   if (!s1) return false;
@@ -34347,6 +35117,9 @@ bool mg_wifi_ap_stop(void) {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/ra.c"
 #endif
+
+
+
 
 
 #if MG_ENABLE_TCPIP && \
@@ -34510,6 +35283,7 @@ static bool mg_tcpip_driver_ra_init(struct mg_tcpip_if *ifp) {
   MG_DEBUG(("PHY addr: %d, smispin: %d", d->phy_addr, s_smispin));
   struct mg_phy phy = {raeth_read_phy, raeth_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // Select RMII mode,
   ETHERC->ECMR = MG_BIT(2) | MG_BIT(1);  // 100M, Full-duplex, CRC
@@ -34612,8 +35386,763 @@ struct mg_tcpip_driver mg_tcpip_driver_ra = {mg_tcpip_driver_ra_init,
 #endif
 
 #ifdef MG_ENABLE_LINES
+#line 1 "src/drivers/radio.c"
+#endif
+// Copyright (c) 2026 Cesanta Software Limited
+// All rights reserved
+
+
+
+
+
+
+#if MG_ENABLE_TCPIP
+
+#define MGI_ETH_MAX 1514
+#define MGI_TX_DST_LEN 2
+
+// The radio, chosen by MG_RADIO. A frame starts with the radio header, with
+// the radio addresses, then the mesh header: type, then burst: the
+// fragment's index << 4 | the last fragment's index. Then the payload
+#if MG_RADIO == MG_RADIO_BLE
+#define MGI_RADIO_MTU 251           // Largest frame: BLE 5 data length
+#define MGI_RADIO_BITRATE 2000000   // Bits per second on air
+#define MGI_RADIO_OVERHEAD 11       // Preamble, access address, length, CRC
+#define MGI_RADIO_TURNAROUND_US 40  // Receive to transmit: nRF52840 fast ramp
+#define MGI_RADIO_IFS_US 300        // Gap between transmissions
+#define MGI_RADIO_HDR_LEN 4         // Destination, source
+
+// Write the radio header. Little endian
+static void mgi_radio_write_hdr(uint8_t *buf, uint16_t dst, uint16_t src) {
+  buf[0] = (uint8_t) dst, buf[1] = (uint8_t) (dst >> 8);
+  buf[2] = (uint8_t) src, buf[3] = (uint8_t) (src >> 8);
+}
+
+// Read the radio header. The access address already keeps other networks out
+static bool mgi_radio_parse_hdr(const uint8_t *buf, size_t len, uint16_t *dst,
+                                uint16_t *src) {
+  if (len < MGI_RADIO_HDR_LEN) return false;
+  *dst = (uint16_t) (buf[0] | buf[1] << 8);
+  *src = (uint16_t) (buf[2] | buf[3] << 8);
+  return true;
+}
+#else
+#define MGI_RADIO_MTU 125            // 127 minus FCS
+#define MGI_RADIO_BITRATE 250000     // Bits per second on air
+#define MGI_RADIO_OVERHEAD 8         // Preamble, SFD, PHR, FCS
+#define MGI_RADIO_TURNAROUND_US 100  // Receive to transmit
+#define MGI_RADIO_IFS_US 640         // Gap between transmissions
+#define MGI_RADIO_HDR_LEN 9          // MAC header, short addresses
+
+// MAC header: frame control 0x8841, a data frame, PAN ID compression, short
+// destination and source addresses; sequence number, 0, as nothing uses it
+// yet; PAN ID; destination; source. Little endian, as the standard says
+static void mgi_radio_write_hdr(uint8_t *buf, uint16_t dst, uint16_t src) {
+  buf[0] = 0x41, buf[1] = 0x88, buf[2] = 0;
+  buf[3] = (uint8_t) MG_RADIO_NETWORK;
+  buf[4] = (uint8_t) (MG_RADIO_NETWORK >> 8);
+  buf[5] = (uint8_t) dst, buf[6] = (uint8_t) (dst >> 8);
+  buf[7] = (uint8_t) src, buf[8] = (uint8_t) (src >> 8);
+}
+
+// Read the MAC header. Other networks' frames fail the check
+static bool mgi_radio_parse_hdr(const uint8_t *buf, size_t len, uint16_t *dst,
+                                uint16_t *src) {
+  if (len < MGI_RADIO_HDR_LEN || buf[0] != 0x41 || buf[1] != 0x88 ||
+      buf[3] != (uint8_t) MG_RADIO_NETWORK ||
+      buf[4] != (uint8_t) (MG_RADIO_NETWORK >> 8)) {
+    return false;
+  }
+  *dst = (uint16_t) (buf[5] | buf[6] << 8);
+  *src = (uint16_t) (buf[7] | buf[8] << 8);
+  return true;
+}
+#endif
+
+#define MGI_FRAME_HDR_LEN (MGI_RADIO_HDR_LEN + 2)  // Radio and mesh headers
+#define MGI_FRAG_CAP (MGI_RADIO_MTU - MGI_FRAME_HDR_LEN)  // Payload per frame
+#define MGI_TX_QUEUE_SIZE 2048  // Ethernet frames to send, as bursts
+#define MGI_RX_STAMP_LEN sizeof(uint64_t)
+#define MGI_RX_QUEUE_SIZE (16 * (MGI_RX_STAMP_LEN + MGI_RADIO_MTU + 8))
+
+// A radio interface's state, its driver_data, allocated by mg_radio_init()
+struct mg_radio_node {
+  bool (*hw_poll)(struct mg_tcpip_if *);  // Hardware: service it
+  size_t (*hw_tx)(struct mg_tcpip_if *, const void *, size_t);  // Start TX
+  struct mg_tcpip_if *ifp;         // Radio interface
+  struct mg_tcpip_if *lan;         // Bridge: LAN interface. NULL: a node
+  struct mg_queue frames;          // Received radio frames, with arrival times
+  struct mg_queue tx;              // Ethernet frames to send, one burst each
+  uint64_t now;                    // Current poll time, us
+  uint64_t tx_at;                  // Earliest next radio TX, us
+  uint64_t burst_at;               // Next fragment TX, us
+  uint64_t deadline;               // End of the current turn, us
+  uint64_t answer_by;             // Node: first answer frame must end by then
+  uint64_t heard_at;               // Node: last frame from the bridge, us
+  size_t rx_len;                   // Ethernet frame waiting for the stack
+  size_t tx_offset;                // Next fragment of the queued burst
+  struct mgi_radio_peer *members;  // Bridge: members, round-robin order
+  struct mgi_radio_peer *current;  // Bridge: member whose turn is active/next
+  struct mgi_radio_peer *fanout;   // Bridge: next broadcast recipient
+  uint32_t random;                 // PRNG state, for join timing
+  uint16_t radio_address;          // Our radio address, made from the MAC
+  uint16_t coordinator;            // Node: the bridge's radio address
+  uint8_t phase;                   // Turn: idle, join or data
+  uint8_t rx_expected;  // Next fragment: index << 4 | last index. 0xff: idle
+  bool joined;          // Node: member of the mesh
+  bool granted;         // Node: had a turn this round
+  bool rejoin;          // Node: just left, answer the next join window
+  uint8_t missed;       // Node: rounds in a row without a turn
+  uint8_t rx_buf[MGI_ETH_MAX];         // Ethernet frame being reassembled
+  char tx_buf[MGI_TX_QUEUE_SIZE];      // Storage of the tx queue
+  char frames_buf[MGI_RX_QUEUE_SIZE];  // Storage of the frames queue
+};
+
+// Time on air of a len byte frame, us
+static uint64_t mgi_radio_airtime(size_t len) {
+  return ((uint64_t) (len + MGI_RADIO_OVERHEAD) * 8000000 + MGI_RADIO_BITRATE -
+          1) /
+         MGI_RADIO_BITRATE;
+}
+
+// Each queue record holds a destination and a complete burst.
+static size_t mgi_radio_queue(struct mg_radio_node *node, struct mg_queue *q,
+                              const void *buf, size_t len, uint16_t dst,
+                              uint8_t type) {
+  const uint8_t *eth = (const uint8_t *) buf;
+  size_t hdr = MGI_FRAME_HDR_LEN, cap = MGI_RADIO_MTU - hdr;
+  size_t frames, size, i;
+  char *record;
+  uint8_t *out;
+  if (len < 14 || len > MGI_ETH_MAX) return 0;
+  frames = (len + cap - 1) / cap;
+  size = MGI_TX_DST_LEN + len + frames * (1 + hdr);
+  if (mg_queue_next(q, NULL) == 0) mg_queue_init(q, q->buf, q->size);
+  if (mg_queue_book(q, &record, size) < size) {
+    MG_ERROR(("TX queue full: need %u, head %u, tail %u, size %u",
+              (unsigned) size, (unsigned) q->head, (unsigned) q->tail,
+              (unsigned) q->size));
+    return 0;
+  }
+  out = (uint8_t *) record;
+  *out++ = (uint8_t) (dst >> 8);
+  *out++ = (uint8_t) dst;
+  for (i = 0; i < frames; i++) {
+    size_t chunk = len - i * cap;
+    if (chunk > cap) chunk = cap;
+    *out++ = (uint8_t) (hdr + chunk);
+    mgi_radio_write_hdr(out, dst, node->radio_address);
+    out[MGI_RADIO_HDR_LEN] = type;
+    out[MGI_RADIO_HDR_LEN + 1] = (uint8_t) (i << 4 | (frames - 1));
+    memcpy(out + hdr, eth + i * cap, chunk);
+    out += hdr + chunk;
+  }
+  mg_queue_add(q, size);
+  return len;
+}
+
+#define MGI_JOIN_WINDOW_US 3000
+#define MGI_JOIN_TURN_US 192
+#define MGI_JOIN_JITTER_US 640
+#define MGI_TX_RETRY_US 32
+// Node: finish the first answer frame this much before the bridge stops
+// waiting
+#define MGI_ANSWER_MARGIN_US 500
+#define MGI_JOIN_UP_LEN (MGI_FRAME_HDR_LEN + 6)  // Payload: the MAC address
+#define MGI_MAX_FRAGMENTS 14
+// Node: rounds without a turn that prove the bridge no longer lists us
+#define MGI_MAX_MISSED_ROUNDS 3
+
+enum { MGI_JOIN_DOWN = 1, MGI_JOIN_UP, MGI_DATA_DOWN, MGI_DATA_UP };
+
+enum { MGI_TURN_IDLE, MGI_TURN_JOIN, MGI_TURN_DATA };
+
+struct mgi_radio_peer {
+  struct mgi_radio_peer *next;  // Next member in round-robin order
+  uint16_t radio_address;       // Source address supplied in MGI_JOIN_UP
+  uint8_t mac[6];               // Ethernet MAC supplied in MGI_JOIN_UP
+  uint64_t expire_at;  // First missed turn + MG_RADIO_TIMEOUT_MS, 0: answering
+};
+
+static uint32_t mgi_radio_random(struct mg_radio_node *node) {
+  uint32_t *random = &node->random;
+  if (*random == 0) {
+    size_t i;
+    *random = (uint32_t) mg_now();
+    for (i = 0; i < 6; i++) *random = *random * 33u + node->ifp->mac[i];
+    if (*random == 0) *random = 1;
+  }
+  *random ^= *random << 13;
+  *random ^= *random >> 17;
+  *random ^= *random << 5;
+  return *random;
+}
+
+// Read a frame's radio addresses to dst and src, and return its type, from
+// the mesh header. 0: not a frame of ours
+static unsigned mgi_radio_frame_parse(const uint8_t *frame, size_t len,
+                                      uint16_t *dst, uint16_t *src) {
+  if (len < MGI_FRAME_HDR_LEN || !mgi_radio_parse_hdr(frame, len, dst, src)) {
+    return 0;
+  }
+  return frame[MGI_RADIO_HDR_LEN];
+}
+
+// Write a frame's headers: the radio's, to dst from src, then ours: type,
+// and burst: high nibble is the index, low nibble is the last index
+static void mgi_radio_frame_header(uint8_t *frame, uint16_t dst, uint16_t src,
+                                   uint8_t type, uint8_t burst) {
+  mgi_radio_write_hdr(frame, dst, src);
+  frame[MGI_RADIO_HDR_LEN] = type, frame[MGI_RADIO_HDR_LEN + 1] = burst;
+}
+
+// Hand a radio frame to the hardware.
+static bool mgi_radio_send(struct mg_radio_node *node, const void *frame,
+                           size_t len) {
+  return node->hw_tx(node->ifp, frame, len) == len;
+}
+
+static bool mgi_radio_control_send(struct mg_radio_node *node, uint16_t dst,
+                                   uint8_t command) {
+  uint8_t frame[MGI_JOIN_UP_LEN] = {0};
+  size_t len = MGI_FRAME_HDR_LEN;
+  mgi_radio_frame_header(frame, dst, node->radio_address, command, 0);
+  if (command == MGI_JOIN_UP) {
+    memcpy(frame + MGI_FRAME_HDR_LEN, node->ifp->mac, 6);
+    len = MGI_JOIN_UP_LEN;
+  }
+  return node->now >= node->tx_at && mgi_radio_send(node, frame, len);
+}
+
+// Time on air of a burst carrying len bytes, gaps between frames included
+static uint64_t mgi_radio_burst_time(size_t len) {
+  size_t frames = len == 0 ? 1 : (len + MGI_FRAG_CAP - 1) / MGI_FRAG_CAP;
+  return (frames - 1) * (mgi_radio_airtime(MGI_RADIO_MTU) + MGI_RADIO_IFS_US) +
+         mgi_radio_airtime(MGI_FRAME_HDR_LEN + len -
+                           (frames - 1) * MGI_FRAG_CAP);
+}
+
+// End the current turn. A queued burst is used up only when done: all its
+// frames went out. Otherwise it stays queued, and a later turn sends it again
+static void mgi_radio_tx_finish(struct mg_radio_node *node, bool done) {
+  if (node->tx_offset != 0 && done) {
+    if (node->fanout != NULL) node->fanout = node->fanout->next;
+    if (node->fanout == NULL) {
+      size_t len = mg_queue_next(&node->tx, NULL);
+      mg_queue_del(&node->tx, len);
+    }
+  }
+  node->tx_offset = 0;
+  node->burst_at = (uint64_t) -1;
+}
+
+static void mgi_radio_tx_step(struct mg_radio_node *node, uint64_t now) {
+  uint8_t empty[MGI_FRAME_HDR_LEN], *frame = empty;
+  size_t len = MGI_FRAME_HDR_LEN, record_len = 0;
+  uint16_t dst;
+  uint8_t command;
+  if (now < node->burst_at) return;
+  if (now >= node->deadline) {
+    mgi_radio_tx_finish(node, false);
+    return;
+  }
+  dst = node->lan == NULL ? node->coordinator : node->current->radio_address;
+  command = node->lan == NULL ? MGI_DATA_UP : MGI_DATA_DOWN;
+  if (node->tx_offset != 0) {
+    char *record;
+    uint8_t *part;
+    record_len = mg_queue_next(&node->tx, &record);
+    part = (uint8_t *) record + node->tx_offset;
+    len = part[0];
+    frame = part + 1;
+    mgi_radio_write_hdr(frame, dst, node->radio_address);
+  } else {
+    mgi_radio_frame_header(frame, dst, node->radio_address, command, 0);
+  }
+  // A node's first answer frame: if it cannot end on air before the bridge
+  // stops waiting, stay silent. The queued frame waits for the next turn
+  if (node->lan == NULL &&
+      (node->tx_offset == 0 || node->tx_offset == MGI_TX_DST_LEN) &&
+      now + mgi_radio_airtime(len) > node->answer_by) {
+    node->tx_offset = 0;
+    node->burst_at = (uint64_t) -1;
+    return;
+  }
+  if (now < node->tx_at || !mgi_radio_send(node, frame, len)) {
+    node->burst_at = now + MGI_TX_RETRY_US;
+    return;
+  }
+  if (node->tx_offset == 0 || (node->tx_offset += len + 1) == record_len) {
+    // Bridge: the turn's last frame is out, wait for the answer
+    if (node->lan != NULL)
+      node->deadline =
+          now + mgi_radio_airtime(len) + MG_RADIO_ANSWER_TIMEOUT_US;
+    mgi_radio_tx_finish(node, true);
+  } else {
+    node->burst_at = now + mgi_radio_airtime(len) + MGI_RADIO_IFS_US;
+  }
+}
+
+static void mgi_radio_tx_begin(struct mg_radio_node *node, bool burst,
+                               uint64_t now, uint64_t deadline) {
+  node->phase = MGI_TURN_DATA;
+  node->answer_by = (uint64_t) -1;  // Node sets it after a grant
+  node->tx_offset = burst ? MGI_TX_DST_LEN : 0;
+  node->burst_at = now;
+  node->deadline = deadline;
+}
+
+// Return the assembled length, zero for an empty frame, or -1 if incomplete
+// or invalid. Full non-final fragments make the write offset derivable.
+static int mgi_radio_data_receive(struct mg_radio_node *node,
+                                  const uint8_t *frame, size_t len,
+                                  uint64_t now) {
+  unsigned burst = frame[MGI_FRAME_HDR_LEN - 1], index = burst >> 4,
+           last = burst & 15;
+  size_t chunk = len - MGI_FRAME_HDR_LEN, cap = MGI_FRAG_CAP;
+  size_t offset = index * cap;
+  if (index == 0) {
+    node->rx_expected = (uint8_t) burst;
+    if (node->lan == NULL)
+      node->deadline = now + mgi_radio_burst_time(MGI_ETH_MAX) +
+                       2 * MGI_RADIO_IFS_US + MGI_JOIN_TURN_US;
+  }
+  if (last >= MGI_MAX_FRAGMENTS || index > last || burst != node->rx_expected ||
+      chunk > cap || now > node->deadline || (index < last && chunk != cap) ||
+      (last != 0 && chunk == 0) || offset + chunk > sizeof(node->rx_buf)) {
+    MG_ERROR(
+        ("%s: fragment %u/%u dropped, expected %u/%u, %u bytes, %lld us "
+         "past deadline",
+         node->lan == NULL ? "Node" : "Bridge", index, last,
+         (unsigned) node->rx_expected >> 4, node->rx_expected & 15U,
+         (unsigned) chunk, (int64_t) (now - node->deadline)));
+    node->rx_expected = 0xff;
+    return -1;
+  }
+  memcpy(node->rx_buf + offset, frame + MGI_FRAME_HDR_LEN, chunk);
+  if (index < last) {
+    node->rx_expected = (uint8_t) (burst + 0x10);
+    // Bridge: an answer is under way, wait for its next fragment
+    if (node->lan != NULL)
+      node->deadline = now + mgi_radio_airtime(MGI_RADIO_MTU) +
+                       MGI_RADIO_IFS_US + MG_RADIO_ANSWER_TIMEOUT_US;
+    return -1;
+  }
+  node->rx_expected = 0xff;
+  return offset + chunk == 0 || offset + chunk >= 14 ? (int) (offset + chunk)
+                                                     : -1;
+}
+
+// Bridge scheduling and Ethernet forwarding.
+
+static uint16_t mgi_radio_join_field(const uint8_t *p) {
+  return (uint16_t) ((unsigned) p[0] * 256 + p[1]);
+}
+
+// Return chaddr for an Ethernet DHCP server reply, even when broadcast.
+static const uint8_t *mgi_radio_dhcp_client(const uint8_t *frame, size_t len) {
+  size_t ip_len, ihl, udp_len;
+  const uint8_t *udp, *dhcp;
+  if (len < 34 || mgi_radio_join_field(frame + 12) != 0x0800 ||
+      (frame[14] >> 4) != 4 || frame[23] != 17 ||
+      (mgi_radio_join_field(frame + 20) & 0x3fff) != 0)
+    return NULL;
+  ip_len = mgi_radio_join_field(frame + 16);
+  ihl = (size_t) (frame[14] & 15) * 4;
+  if (ihl < 20 || ip_len > len - 14 || ip_len < ihl + 8 + 240) return NULL;
+  udp = frame + 14 + ihl;
+  udp_len = mgi_radio_join_field(udp + 4);
+  if (mgi_radio_join_field(udp) != 67 || mgi_radio_join_field(udp + 2) != 68 ||
+      udp_len < 8 + 240 || udp_len > ip_len - ihl)
+    return NULL;
+  dhcp = udp + 8;
+  if (dhcp[0] != 2 || dhcp[1] != 1 || dhcp[2] != 6 ||
+      memcmp(dhcp + 236, "\x63\x82\x53\x63", 4) != 0)
+    return NULL;
+  return dhcp + 28;
+}
+
+static size_t mgi_radio_enqueue(struct mg_radio_node *node, const void *buf,
+                                size_t len) {
+  const uint8_t *frame = (const uint8_t *) buf;
+  if (node->lan == NULL)
+    return mgi_radio_queue(node, &node->tx, buf, len, node->coordinator,
+                           MGI_DATA_UP);
+  if (len >= 14 && len <= MGI_ETH_MAX) {
+    const uint8_t *client = mgi_radio_dhcp_client(frame, len);
+    const uint8_t *dst = client == NULL ? frame : client;
+    bool multicast = client == NULL && (frame[0] & 1) != 0;
+    struct mgi_radio_peer *peer;
+    for (peer = node->members; peer != NULL; peer = peer->next) {
+      if (multicast || memcmp(dst, peer->mac, 6) == 0) {
+        uint16_t addr = multicast ? 0xffffu : peer->radio_address;
+        return mgi_radio_queue(node, &node->tx, buf, len, addr, MGI_DATA_DOWN);
+      }
+    }
+  }
+  return 0;
+}
+
+static void mgi_radio_bridge_queue_lan(struct mg_radio_node *bridge) {
+  struct mg_queue *rx = &bridge->lan->recv_queue;
+  char *buf;
+  size_t len;
+  while ((len = mg_queue_next(rx, &buf)) > 0) {
+    bridge->ifp->driver->tx(buf, len, bridge->ifp);
+    mg_queue_del(rx, len);
+  }
+}
+
+static void mgi_radio_bridge_rx(uint64_t now, struct mg_radio_node *b,
+                                const uint8_t *frame, size_t len) {
+  struct mgi_radio_peer *peer;
+  uint16_t dst = 0, src = 0;
+  unsigned command = mgi_radio_frame_parse(frame, len, &dst, &src);
+  if (command == MGI_DATA_UP && dst == b->radio_address &&
+      b->phase == MGI_TURN_DATA && b->current != NULL &&
+      src == b->current->radio_address && now <= b->deadline) {
+    int received = mgi_radio_data_receive(b, frame, len, now);
+    if (received < 0) return;
+    if (received != 0) {
+      b->lan->driver->tx(b->rx_buf, (size_t) received, b->lan);
+    }
+    b->current->expire_at = 0;
+    b->current = b->current->next;
+    b->phase = MGI_TURN_IDLE;
+    b->deadline = now;
+    return;
+  }
+  if (command == MGI_DATA_UP && dst == b->radio_address) {
+    MG_ERROR(
+        ("Bridge: fragment %u/%u from %04x outside its turn: phase %u, "
+         "turn of %04x, %lld us past deadline",
+         frame[MGI_FRAME_HDR_LEN - 1] >> 4U, frame[MGI_FRAME_HDR_LEN - 1] & 15U,
+         src, b->phase, b->current == NULL ? 0 : b->current->radio_address,
+         (int64_t) (now - b->deadline)));
+    return;
+  }
+  if (len != MGI_JOIN_UP_LEN || command != MGI_JOIN_UP ||
+      dst != b->radio_address || b->phase != MGI_TURN_JOIN ||
+      now >= b->deadline) {
+    return;
+  }
+  if (src == 0 || src == 0xffffu) return;
+  for (peer = b->members; peer != NULL; peer = peer->next) {
+    if (peer->radio_address == src) break;
+  }
+  if (peer == NULL) {
+    peer = (struct mgi_radio_peer *) mg_calloc(1, sizeof(*peer));
+    if (peer == NULL) return;
+    peer->radio_address = src;
+    peer->next = b->members;
+    b->members = peer;
+    MG_DEBUG(("Member %M joined, radio address %04x", mg_print_mac,
+              frame + MGI_FRAME_HDR_LEN, src));
+  }
+  memcpy(peer->mac, frame + MGI_FRAME_HDR_LEN, sizeof(peer->mac));
+  peer->expire_at = 0;
+}
+
+// Member peer did not answer its turn. The first miss starts the timeout. If
+// it is still silent when that ends, it is gone: remove it, and its queued
+// downlink frames
+static void mgi_radio_member_missed(struct mg_radio_node *node,
+                                    struct mgi_radio_peer *peer, uint64_t now) {
+  if (peer->expire_at == 0) peer->expire_at = now + MG_RADIO_TIMEOUT_MS * 1000;
+  if (now < peer->expire_at) return;
+  MG_DEBUG(("Member %M removed: no answer for %d ms", mg_print_mac, peer->mac,
+            MG_RADIO_TIMEOUT_MS));
+  if (node->fanout == peer) {
+    node->fanout = peer->next;
+    if (node->fanout == NULL) {
+      size_t len = mg_queue_next(&node->tx, NULL);
+      mg_queue_del(&node->tx, len);
+    }
+  }
+  LIST_DELETE(struct mgi_radio_peer, &node->members, peer);
+  mg_free(peer);
+}
+
+// A broadcast occupies one record and is sent once to each member in list
+// order.
+static size_t mgi_radio_bridge_burst(struct mg_radio_node *node,
+                                     struct mgi_radio_peer *peer) {
+  char *record;
+  size_t len;
+  while ((len = mg_queue_next(&node->tx, &record)) != 0) {
+    uint16_t dst = mgi_radio_join_field((const uint8_t *) record);
+    struct mgi_radio_peer *member;
+    if (dst == 0xffffu) {
+      if (node->fanout == NULL) node->fanout = node->members;
+      return node->fanout == peer ? len : 0;
+    }
+    if (dst == peer->radio_address) return len;
+    for (member = node->members; member != NULL; member = member->next) {
+      if (member->radio_address == dst) return 0;
+    }
+    mg_queue_del(&node->tx, len);  // Its destination has left.
+  }
+  return 0;
+}
+
+static uint64_t mgi_radio_queued_burst_time(struct mg_radio_node *node,
+                                            size_t len) {
+  char *record;
+  size_t frames;
+  if (len == 0) return mgi_radio_burst_time(0);
+  mg_queue_next(&node->tx, &record);
+  // Fragment zero carries the final index. Count overhead and IFS per frame.
+  frames = ((uint8_t) record[MGI_TX_DST_LEN + MGI_FRAME_HDR_LEN] & 15u) + 1u;
+  return mgi_radio_airtime(len - MGI_TX_DST_LEN - frames +
+                           (frames - 1) * MGI_RADIO_OVERHEAD) +
+         (frames - 1) * MGI_RADIO_IFS_US;
+}
+
+static void mgi_radio_bridge_io(uint64_t now, struct mg_radio_node *b) {
+  mgi_radio_bridge_queue_lan(b);
+  if (now >= b->deadline) {
+    if (b->burst_at != (uint64_t) -1) mgi_radio_tx_finish(b, false);
+    if (b->phase == MGI_TURN_DATA && b->current != NULL) {
+      struct mgi_radio_peer *peer = b->current;
+      b->current = peer->next;
+      mgi_radio_member_missed(b, peer, now);
+    } else if (b->phase == MGI_TURN_JOIN) {
+      b->current = b->members;
+    }
+    b->phase = MGI_TURN_IDLE;
+    if (b->current != NULL) {
+      size_t burst = mgi_radio_bridge_burst(b, b->current);
+      uint64_t down = mgi_radio_queued_burst_time(b, burst);
+      b->rx_expected = 0xff;
+      down += mgi_radio_burst_time(MGI_ETH_MAX);
+      mgi_radio_tx_begin(b, burst != 0, now,
+                         now + down + 2 * MGI_RADIO_IFS_US + MGI_JOIN_TURN_US);
+    } else if (mgi_radio_control_send(b, 0xffffu, MGI_JOIN_DOWN)) {
+      b->phase = MGI_TURN_JOIN;
+      b->deadline = now + MGI_JOIN_WINDOW_US;
+    }
+    if (b->deadline <= now) b->deadline = now + MGI_JOIN_TURN_US;
+  }
+}
+
+// Node: leave the mesh, and answer the next join window. Queued frames are
+// dropped, so a node that lost its bridge does not keep a full queue that
+// refuses every new frame. The stack sees the link go down on its next 1s
+// tick, from mg_radio_poll()
+static void mgi_radio_node_leave(struct mg_radio_node *n) {
+  n->joined = false;
+  n->granted = false;
+  n->rejoin = true;
+  n->missed = 0;
+  n->phase = MGI_TURN_IDLE;
+  n->burst_at = (uint64_t) -1;
+  n->tx_offset = 0;
+  n->rx_expected = 0xff;
+  mg_queue_init(&n->tx, n->tx_buf, sizeof(n->tx_buf));
+}
+
+static void mgi_radio_node_rx(struct mg_radio_node *n, uint64_t now,
+                              uint8_t *frame, size_t len) {
+  uint16_t dst = 0, src = 0;
+  unsigned command = mgi_radio_frame_parse(frame, len, &dst, &src);
+  if (command != 0 && n->coordinator != 0 && src == n->coordinator) {
+    n->heard_at = now;
+  }
+  if (command == MGI_JOIN_DOWN && len == MGI_FRAME_HDR_LEN && dst == 0xffffu) {
+    // The bridge gives each member a turn every round, before its JOIN_DOWN.
+    // Rounds in a row without a turn mean it does not list us, e.g. it was
+    // restarted: leave at once, and answer this join window
+    if (n->joined && src == n->coordinator && n->granted) {
+      n->granted = false;
+      n->missed = 0;
+    } else if (n->joined && src == n->coordinator &&
+               ++n->missed >= MGI_MAX_MISSED_ROUNDS) {
+      MG_INFO(("Left the mesh: no turn in %d rounds", MGI_MAX_MISSED_ROUNDS));
+      mgi_radio_node_leave(n);
+    }
+    // Spread contenders across windows as well as within the reply window.
+    // A node that just left answers the first window it sees
+    if (!n->joined && (n->rejoin || (mgi_radio_random(n) % 64) == 0)) {
+      n->rejoin = false;
+      n->coordinator = src;
+      n->phase = MGI_TURN_JOIN;
+      n->burst_at =
+          now + MGI_JOIN_TURN_US + mgi_radio_random(n) % MGI_JOIN_JITTER_US;
+    }
+  } else if (command == MGI_DATA_DOWN && n->coordinator != 0 &&
+             dst == n->radio_address && src == n->coordinator) {
+    int received = mgi_radio_data_receive(n, frame, len, now);
+    if (received < 0) return;
+    if (!n->joined) MG_INFO(("Joined the mesh, bridge address %04x", src));
+    n->joined = true;
+    n->granted = true;
+    n->missed = 0;
+    if (received != 0) {
+      struct mg_tcpip_if *ifp = n->ifp;
+      if (n->rx_len != 0 || (size_t) received > ifp->recv_queue.size) {
+        ifp->ndrop++;
+      } else {
+        memcpy(ifp->recv_queue.buf, n->rx_buf, (size_t) received);
+        n->rx_len = (size_t) received;
+      }
+    }
+    // A grant that waited in the receive queue while the node was busy, e.g.
+    // computing TLS keys, is too old to answer. Leave the turn state alone:
+    // queued frames go out on the first grant that can still be answered
+    if (n->now + MGI_ANSWER_MARGIN_US >= now + MG_RADIO_ANSWER_TIMEOUT_US) {
+      return;
+    }
+    if (n->burst_at != (uint64_t) -1) mgi_radio_tx_finish(n, false);
+    mgi_radio_tx_begin(n, mg_queue_next(&n->tx, NULL) != 0, now,
+                       now + mgi_radio_burst_time(MGI_ETH_MAX) +
+                           2 * MGI_RADIO_IFS_US + MGI_JOIN_TURN_US);
+    n->answer_by = now + MG_RADIO_ANSWER_TIMEOUT_US - MGI_ANSWER_MARGIN_US;
+  }
+}
+
+// Handle a received radio frame. Its timing counts from its arrival, us
+static void mgi_radio_input(struct mg_radio_node *node, uint64_t arrived,
+                            void *buf, size_t len) {
+  uint64_t ready = node->now + MGI_RADIO_TURNAROUND_US;
+  if (node->tx_at < ready) node->tx_at = ready;
+  if (node->lan != NULL) {
+    mgi_radio_bridge_rx(arrived, node, (const uint8_t *) buf, len);
+  } else {
+    mgi_radio_node_rx(node, arrived, (uint8_t *) buf, len);
+  }
+}
+
+static void mgi_radio_tick(struct mg_radio_node *node, uint64_t now) {
+  node->now = now;
+  if (node->lan != NULL) {
+    mgi_radio_bridge_io(now, node);
+    mgi_radio_tx_step(node, now);
+    return;
+  }
+  // No JOIN_DOWN comes from a silent bridge, so the turn timeout never fires
+  if (node->joined &&
+      now > node->heard_at + (uint64_t) MG_RADIO_TIMEOUT_MS * 1000) {
+    MG_INFO(("Left the mesh: bridge silent for %d ms", MG_RADIO_TIMEOUT_MS));
+    mgi_radio_node_leave(node);
+  }
+  if (node->phase == MGI_TURN_JOIN) {
+    if (node->burst_at <= now) {
+      if (now - node->burst_at <= MGI_JOIN_TURN_US && !node->joined)
+        mgi_radio_control_send(node, node->coordinator, MGI_JOIN_UP);
+      node->burst_at = (uint64_t) -1;
+      node->phase = MGI_TURN_IDLE;
+    }
+  } else {
+    mgi_radio_tx_step(node, now);
+  }
+}
+
+bool mg_radio_init(struct mg_tcpip_if *ifp,
+                   bool (*hw_init)(struct mg_tcpip_if *, uint16_t addr),
+                   bool (*hw_poll)(struct mg_tcpip_if *),
+                   size_t (*hw_tx)(struct mg_tcpip_if *, const void *,
+                                   size_t)) {
+  struct mg_radio_node *node =
+      (struct mg_radio_node *) mg_calloc(1, sizeof(*node));
+  if (node == NULL) return false;
+  node->hw_poll = hw_poll, node->hw_tx = hw_tx;
+  node->ifp = ifp;
+  node->radio_address =
+      (uint16_t) (2 + ((unsigned) ifp->mac[4] * 256 + ifp->mac[5]) % 65532u);
+  node->burst_at = (uint64_t) -1;
+  node->rx_expected = 0xff;
+  mg_queue_init(&node->tx, node->tx_buf, sizeof(node->tx_buf));
+  mg_queue_init(&node->frames, node->frames_buf, sizeof(node->frames_buf));
+  ifp->driver_data = node;
+  if (hw_init(ifp, node->radio_address)) {
+    MG_INFO(("Radio %s, channel %d, network %#lx, address %#04x",
+             MG_RADIO == MG_RADIO_BLE ? "BLE" : "802.15.4", MG_RADIO_CHANNEL,
+             (unsigned long) MG_RADIO_NETWORK, node->radio_address));
+    return true;
+  }
+  ifp->driver_data = NULL;
+  mg_free(node);
+  return false;
+}
+
+void mg_radio_bridge(struct mg_tcpip_if *ifp, struct mg_tcpip_if *lan) {
+  struct mg_radio_node *node = (struct mg_radio_node *) ifp->driver_data;
+  node->lan = lan;
+}
+
+size_t mg_radio_tx(const void *buf, size_t len, struct mg_tcpip_if *ifp) {
+  struct mg_radio_node *node = (struct mg_radio_node *) ifp->driver_data;
+  size_t n = mgi_radio_enqueue(node, buf, len);
+  if (n != len) {  // Mongoose ignores a failed send: count and report it
+    ifp->nerr++;
+    MG_ERROR(("Mesh refused a %u byte frame", (unsigned) len));
+  }
+  return n;
+}
+
+size_t mg_radio_rx(void *buf, size_t len, struct mg_tcpip_if *ifp) {
+  struct mg_radio_node *node = (struct mg_radio_node *) ifp->driver_data;
+  size_t n = node->rx_len;
+  if (n > len) return 0;
+  if (n != 0 && buf != ifp->recv_queue.buf) memcpy(buf, ifp->recv_queue.buf, n);
+  node->rx_len = 0;
+  return n;
+}
+
+void mg_radio_rx_queue(struct mg_tcpip_if *ifp, const void *frame, size_t len) {
+  struct mg_radio_node *node = (struct mg_radio_node *) ifp->driver_data;
+  uint64_t arrived = mg_micros();
+  size_t need = MGI_RX_STAMP_LEN + len;
+  uint16_t dst, src;
+  char *p;
+  if (len > MGI_RADIO_MTU ||
+      !mgi_radio_parse_hdr((const uint8_t *) frame, len, &dst, &src) ||
+      (dst != 0xffffu && dst != node->radio_address)) {
+    return;
+  }
+  if (mg_queue_book(&node->frames, &p, need) < need) {
+    ifp->ndrop++;
+    return;
+  }
+  memcpy(p, &arrived, MGI_RX_STAMP_LEN);
+  memcpy(p + MGI_RX_STAMP_LEN, frame, len);
+  mg_queue_add(&node->frames, need);
+}
+
+// Process queued radio frames, oldest first, each with its arrival time.
+// Stop while the node holds an Ethernet frame the TCP/IP stack has not taken
+// yet
+bool mg_radio_poll(struct mg_tcpip_if *ifp, bool s1) {
+  struct mg_radio_node *node = (struct mg_radio_node *) ifp->driver_data;
+  bool tx_done = node->hw_poll(ifp);
+  uint64_t now = mg_micros();
+  char *record;
+  size_t len;
+  (void) s1;
+  if (tx_done) node->tx_at = now + MGI_RADIO_IFS_US;
+  node->now = now;
+  while (node->rx_len == 0 &&
+         (len = mg_queue_next(&node->frames, &record)) != 0) {
+    if (len > MGI_RX_STAMP_LEN) {
+      uint64_t arrived;
+      memcpy(&arrived, record, MGI_RX_STAMP_LEN);
+      mgi_radio_input(node, arrived, record + MGI_RX_STAMP_LEN,
+                      len - MGI_RX_STAMP_LEN);
+    }
+    mg_queue_del(&node->frames, len);
+  }
+  mgi_radio_tick(node, now);
+  return node->joined;
+}
+
+#endif
+
+#ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/rw612.c"
 #endif
+
+
+
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_RW612) && MG_ENABLE_DRIVER_RW612
@@ -34682,6 +36211,7 @@ static bool mg_tcpip_driver_rw612_init(struct mg_tcpip_if *ifp) {
   ENET->MSCR = ((d->mdc_cr & 0x3f) << 1) | ((d->mdc_holdtime & 7) << 8);
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, 0);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   ENET->ECR |= MG_BIT(0);  // reset ETH
 
   // initialize descriptors
@@ -34819,8 +36349,13 @@ struct mg_tcpip_driver mg_tcpip_driver_rw612 = {mg_tcpip_driver_rw612_init,
 
 
 
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_RW612W) && \
     MG_ENABLE_DRIVER_RW612W
+
+#if MG_RADIO != MG_RADIO_802154
+#error "MG_ENABLE_DRIVER_RW612W supports MG_RADIO_802154 only"
+#endif
 
 
 
@@ -34930,8 +36465,6 @@ struct mg_rw612 {
   struct mg_tcpip_if *ifp;  // Our interface, for the L2 receive pool
 };
 static struct mg_rw612 s_rw612;
-static struct mg_queue s_rw612w_rx;
-static char s_rw612w_queue[2048];
 
 static void mg_rw612_imu_send(uint8_t type, uint8_t subtype,
                               const uint32_t *payload, uint8_t len) {
@@ -34955,15 +36488,7 @@ static void mg_rw612_control(uint8_t subtype, uint32_t a, uint32_t b,
 }
 
 static void mg_rw612_queue_rx(const uint8_t *frame, size_t len) {
-  {
-    char *dst;
-    if (mg_queue_book(&s_rw612w_rx, &dst, len) >= len) {
-      memcpy(dst, frame, len);
-      mg_queue_add(&s_rw612w_rx, len);
-    } else {
-      s_rw612.ifp->ndrop++;
-    }
-  }
+  mg_radio_rx_queue(s_rw612.ifp, frame, len);
 }
 
 // Spinel packed unsigned integer: 7 bits per byte, LSB first
@@ -35108,7 +36633,8 @@ static bool mg_rw612_imumc_send(const uint8_t *p, size_t len) {
     size_t n = len < MGI_TXBUF_LEN ? len : MGI_TXBUF_LEN;
     uint64_t expire = mg_millis() + 100;
     struct mg_rw612_imumc im;
-    uint32_t i;
+    uint32_t payload[sizeof(im) / sizeof(uint32_t)], i;
+    volatile uint8_t *dst;
     while (s->free_bufs == 0) {
       mg_rw612_poll_imu();
       if (mg_millis() > expire) return false;
@@ -35118,8 +36644,13 @@ static bool mg_rw612_imumc_send(const uint8_t *p, size_t len) {
     memset(&im, 0, sizeof(im));
     im.src = MGI_EPT_LOCAL, im.dst = MGI_EPT_REMOTE, im.len = (uint16_t) n;
     im.data = MGI_TXBUF + i * MGI_TXBUF_LEN;
-    memcpy((void *) (uintptr_t) im.data, p, n);
-    mg_rw612_imu_send(MGI_MSG_IMUMC, 0, (uint32_t *) &im, sizeof(im) / 4);
+    // Shared RAM is in the Device region. memcpy() can use unaligned stores.
+    dst = (volatile uint8_t *) (uintptr_t) im.data;
+    for (i = 0; i < n; i++) dst[i] = p[i];
+    // Copy the object representation instead of aliasing its uint16_t fields.
+    memcpy(payload, &im, sizeof(im));
+    mg_rw612_imu_send(MGI_MSG_IMUMC, 0, payload,
+                      sizeof(payload) / sizeof(payload[0]));
     p += n, len -= n;
   }
   return true;
@@ -35186,7 +36717,7 @@ static size_t mgi_rw612w_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
   memcpy(f + n, buf, len), n += len;
   f[n++] = 0, f[n++] = 0;  // FCS, filled in by the radio
   (void) ifp;
-  f[n++] = MG_802154_CHANNEL;
+  f[n++] = MG_RADIO_CHANNEL;
   f[n++] = 0;  // Max CSMA backoffs
   f[n++] = 0;  // Max frame retries
   f[n++] = 0;  // CSMA disabled for scheduled turns
@@ -35195,11 +36726,9 @@ static size_t mgi_rw612w_radio_tx(struct mg_tcpip_if *ifp, const void *buf,
   return len;
 }
 
-static bool mgi_rw612w_radio_init(struct mg_tcpip_if *ifp) {
+static bool mgi_rw612w_radio_init(struct mg_tcpip_if *ifp, uint16_t address) {
   struct mg_rw612 *s = &s_rw612;
-  struct mg_tcpip_driver_rw612w_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  uint8_t f[8], one = 1, zero = 0, pan[2], addr[2], channel = MG_802154_CHANNEL;
+  uint8_t f[8], one = 1, zero = 0, pan[2], addr[2], channel = MG_RADIO_CHANNEL;
   uint64_t expire;
   if (MGI_MBOX->magic[0] != MGI_SYNC_MAGIC) {
     MG_ERROR(("Radio firmware is not running on CPU2"));
@@ -35238,10 +36767,10 @@ static bool mgi_rw612w_radio_init(struct mg_tcpip_if *ifp) {
   if (!mg_rw612_set(MGI_PROP_PHY_ENABLED, &one, 1)) {
     return mg_rw612_fail("PHY enable failed");
   }
-  pan[0] = (uint8_t) MG_802154_PAN_ID;
-  pan[1] = (uint8_t) (MG_802154_PAN_ID >> 8);
-  addr[0] = (uint8_t) node->radio_address;
-  addr[1] = (uint8_t) (node->radio_address >> 8);
+  pan[0] = (uint8_t) MG_RADIO_NETWORK;
+  pan[1] = (uint8_t) (MG_RADIO_NETWORK >> 8);
+  addr[0] = (uint8_t) address;
+  addr[1] = (uint8_t) (address >> 8);
   if (!mg_rw612_set(MGI_PROP_PHY_CHAN, &channel, 1) ||
       !mg_rw612_set(MGI_PROP_PANID, pan, 2) ||
       !mg_rw612_set(MGI_PROP_SADDR, addr, 2) ||
@@ -35254,84 +36783,40 @@ static bool mgi_rw612w_radio_init(struct mg_tcpip_if *ifp) {
   return true;
 }
 
-static size_t mgi_rw612w_tx(const void *buf, size_t len,
-                            struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_rw612w_data *data = ifp->driver_data;
-  return data->mesh->strategy->tx(data->mesh, buf, len);
-}
-
-static size_t mgi_rw612w_rx(void *buf, size_t cap, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_rw612w_data *data = ifp->driver_data;
-  size_t len = data->mesh->rx_len;
-  if (len > cap) return 0;
-  if (len != 0 && buf != ifp->recv_queue.buf)
-    memcpy(buf, ifp->recv_queue.buf, len);
-  data->mesh->rx_len = 0;
-  return len;
-}
-
-static bool mgi_rw612w_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_driver_rw612w_data *data = ifp->driver_data;
-  struct mg_mesh_node *node = data->mesh;
-  uint64_t now = mg_micros();
-  char *buf;
-  size_t len;
-  (void) s1;
+static bool mgi_rw612w_radio_poll(struct mg_tcpip_if *ifp) {
   bool was_sending = s_rw612.txing;
+  (void) ifp;
   mg_rw612_poll_imu();
   if (s_rw612.txing &&
       (s_rw612.rsp || mg_millis() > s_rw612.txstart + MGI_TX_TIMEOUT_MS)) {
     if (!s_rw612.rsp) MG_ERROR(("TX timeout"));
     s_rw612.txing = false;
   }
-  if (was_sending && !s_rw612.txing)
-    node->tx_at = now + node->strategy->radio->ifs_us;
-  node->now = now;
-  while (node->rx_len == 0 && (len = mg_queue_next(&s_rw612w_rx, &buf)) != 0) {
-    node->strategy->rx(node, buf, len);
-    mg_queue_del(&s_rw612w_rx, len);
-  }
-  node->strategy->tick(node, now);
-  return node->joined;
+  return was_sending && !s_rw612.txing;
 }
 
+// The MAC comes from the chip's unique ID
 static bool mgi_rw612w_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_driver_rw612w_data *data = ifp->driver_data;
-  const struct mg_mesh *strategy = data->strategy;
   uint8_t uid[FSL_OCOTP_UID_LENGTH] = {0}, digest[32];
   uint32_t uid_len = sizeof(uid);
-  uint16_t address;
   OCOTP_ReadUniqueID(uid, &uid_len);
   mg_sha256(digest, uid, sizeof(uid));
   memcpy(ifp->mac, digest, 6);
   ifp->mac[0] = 0x02;
-  address =
-      (uint16_t) (2 + ((unsigned) ifp->mac[4] * 256 + ifp->mac[5]) % 65532u);
-  if (strategy == NULL) strategy = &mg_mesh_default;
-  data->mesh = calloc(1, sizeof(*data->mesh));
-  if (data->mesh == NULL) return false;
-  if (!strategy->init(data->mesh, ifp, NULL, address)) {
-    free(data->mesh);
-    data->mesh = NULL;
-    return false;
-  }
-  data->mesh->strategy = strategy;
-  data->mesh->tx = mgi_rw612w_radio_tx;
-  mg_queue_init(&s_rw612w_rx, s_rw612w_queue, sizeof(s_rw612w_queue));
-  if (mgi_rw612w_radio_init(ifp)) return true;
-  strategy->free(data->mesh);
-  free(data->mesh);
-  data->mesh = NULL;
-  return false;
+  return mg_radio_init(ifp, mgi_rw612w_radio_init, mgi_rw612w_radio_poll,
+                       mgi_rw612w_radio_tx);
 }
 
-struct mg_tcpip_driver mg_tcpip_driver_rw612w = {
-    mgi_rw612w_init, mgi_rw612w_tx, mgi_rw612w_rx, mgi_rw612w_poll};
+struct mg_tcpip_driver mg_tcpip_driver_rw612w = {mgi_rw612w_init, mg_radio_tx,
+                                                 mg_radio_rx, mg_radio_poll};
 #endif
 
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/same54.c"
 #endif
+
+
+
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_SAME54) && \
@@ -35459,6 +36944,7 @@ static bool mg_tcpip_driver_same54_init(struct mg_tcpip_if *ifp) {
 
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, 0);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   for (int i = 0; i < ETH_DESC_CNT; i++) {   // Init TX descriptors
     s_txdesc[i][0] = (uint32_t) s_txbuf[i];  // Point to data buffer
@@ -35586,6 +37072,8 @@ struct mg_tcpip_driver mg_tcpip_driver_same54 = {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/sdio.c"
 #endif
+
+
 
 
 #if MG_ENABLE_TCPIP && \
@@ -35762,8 +37250,12 @@ bool mg_sdio_init(struct mg_tcpip_sdio *sdio) {
 
 
 
+
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ST67W6) && \
     MG_ENABLE_DRIVER_ST67W6
+
+bool mg_to_size_t(struct mg_str str, size_t *val);
 
 static struct mg_tcpip_if *s_ifp;
 static uint32_t s_ip, s_mask;
@@ -35951,7 +37443,7 @@ static void st67w6_poll(bool is_at) {
 // - Do not call any AT functions here, otherwise revise st67w6_at_wait()
 // - The module likes to send ERROR along with other events
 static void st67w6_handle_wifi_evnt(char *p, size_t len) {
-  struct mg_str data[2];
+  struct mg_str data[3];
   MG_VERBOSE(("event: %.*s", (int) len, p));
   if (len > 9 && strncmp(p, "CONNECTED", 9) == 0) {
     s_link = true;
@@ -36040,7 +37532,8 @@ static void st67w6_handle_scan_result(char *data, size_t len) {
   if (val == 3 || val == 4 || val == 7) bss.security |= MG_WIFI_SECURITY_WPA2;
   if (val == 6 || val == 7) bss.security |= MG_WIFI_SECURITY_WPA3;
   if (val == 5) bss.security |= MG_WIFI_SECURITY_WPA_ENTERPRISE;
-  if (!mg_span(fields[1], &fields[0], &fields[1], ',')) return;
+  if (!mg_span(fields[1], &fields[0], &fields[1], ',') || fields[0].len < 2)
+    return;
   bss.SSID.buf = fields[0].buf + 1, bss.SSID.len = fields[0].len - 2;
   if (!mg_span(fields[1], &fields[0], &fields[1], ',')) return;
   while (fields[0].buf[0] == ' ') ++fields[0].buf, --fields[0].len;
@@ -36105,12 +37598,11 @@ static bool st67w6_at_cmd(char *cmd, size_t len) {
 }
 
 static bool st67w6_spi_init(void);
-bool mg_to_size_t(struct mg_str str, size_t *val);
 
 static bool st67w6_init(uint8_t *mac) {
   //  struct mg_tcpip_driver_st67w6_data *d = (struct
   //  mg_tcpip_driver_st67w6_data *) s_ifp->driver_data;
-  struct mg_str data[3];
+  struct mg_str data[4];
   size_t val;
   bool is_b = false;
   if (!st67w6_spi_init()) return false;
@@ -36200,7 +37692,7 @@ static size_t st67w6_spi_poll(uint8_t *write, uint8_t *read) {
   struct mg_tcpip_driver_st67w6_data *d =
       (struct mg_tcpip_driver_st67w6_data *) s_ifp->driver_data;
   struct spi_hdr *th, *rh = (struct spi_hdr *) read;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->spi;
+  struct mg_spi *s = (struct mg_spi *) d->spi;
   size_t padded;
   unsigned int times;
 
@@ -36288,6 +37780,9 @@ bool mg_wifi_ap_stop(void) {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/stm32f.c"
 #endif
+
+
+
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_STM32F) && \
@@ -36429,6 +37924,7 @@ static bool mg_tcpip_driver_stm32f_init(struct mg_tcpip_if *ifp) {
   ETH->MACFFR = MG_BIT(10);             // Perfect filtering
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   ETH->DMARDLAR = (uint32_t) (uintptr_t) s_rxdesc;  // RX descriptors
   ETH->DMATDLAR = (uint32_t) (uintptr_t) s_txdesc;  // RX descriptors
   ETH->DMAIER = MG_BIT(6) | MG_BIT(16);             // RIE, NISE
@@ -36540,6 +38036,8 @@ struct mg_tcpip_driver mg_tcpip_driver_stm32f = {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/stm32h.c"
 #endif
+
+
 
 
 #if MG_ENABLE_TCPIP && (MG_ENABLE_DRIVER_STM32H || MG_ENABLE_DRIVER_MCXN || \
@@ -36736,6 +38234,7 @@ static bool mg_tcpip_driver_stm32h_init(struct mg_tcpip_if *ifp) {
 #endif
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, phy_addr, phy_conf);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   ETH->DMACRDLAR =
       (uint32_t) (uintptr_t) s_rxdesc;  // RX descriptors start address
   ETH->DMACRDRLR = ETH_DESC_CNT - 1;    // ring length
@@ -36896,6 +38395,8 @@ struct mg_tcpip_driver mg_tcpip_driver_stm32h = {
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/tm4c.c"
 #endif
+
+
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_TM4C) && MG_ENABLE_DRIVER_TM4C
@@ -37174,6 +38675,9 @@ struct mg_tcpip_driver mg_tcpip_driver_tm4c = {mg_tcpip_driver_tm4c_init,
 #endif
 
 
+
+
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_TMS570) && MG_ENABLE_DRIVER_TMS570
 struct tms570_emac_ctrl {
   volatile uint32_t REVID, SOFTRESET, RESERVED1[1], INTCONTROL, C0RXTHRESHEN,
@@ -37279,6 +38783,7 @@ static bool mg_tcpip_driver_tms570_init(struct mg_tcpip_if *ifp) {
   while (delay-- != 0) (void) 0;
   struct mg_phy phy = {emac_read_phy, emac_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
   uint32_t channel;
   for (channel = 0; channel < 8; channel++) {
     EMAC->MACINDEX = channel;
@@ -37425,13 +38930,1403 @@ struct mg_tcpip_driver mg_tcpip_driver_tms570 = {mg_tcpip_driver_tms570_init,
 
 
 #ifdef MG_ENABLE_LINES
+#line 1 "src/drivers/usb.c"
+#endif
+
+
+
+
+
+
+// USB Ethernet needs the TCP/IP stack, the serial console does not
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) &&           \
+    (MG_ENABLE_DRIVER_USB_RP || MG_ENABLE_DRIVER_USB_NRF52 || \
+     MG_ENABLE_DRIVER_USB_DWC2) &&                            \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+
+// Interfaces: ACM control and data 0/1 if enabled, then NCM control and data.
+// The serial port comes first, so that its name on macOS does not depend on
+// Ethernet: /dev/cu.usbmodem...01
+#define MGI_USB_ETH_IF (MG_USB_IF_ETH_DATA - 1)
+#define MGI_USB_NUM_IFS (2 * MG_ENABLE_USB_ETHERNET + 2 * MG_ENABLE_USB_SERIAL)
+#define MGI_USB_CONFIG_LEN \
+  (9 + 85 * MG_ENABLE_USB_ETHERNET + 66 * MG_ENABLE_USB_SERIAL)
+#if MG_ENABLE_USB_ETHERNET
+#define MGI_USB_PRODUCT "MongooseUsbEthernet"
+#else
+#define MGI_USB_PRODUCT "MongooseUsbSerial"
+#endif
+
+// VID 0xadde, PID 0x40e4: an example, for development only
+static const uint8_t s_device_desc[] = {
+    18, 1, 1, 2, 0xef, 2, 1, 64, 0xde, 0xad, 0xe4, 0x40, 0, 1, 1, 2, 3, 1};
+
+// NCM: endpoints 0x81, 0x02/0x82. ACM: endpoints 0x83, 0x04/0x84
+// clang-format off
+static const uint8_t s_config_desc[] = {
+    9, 2, MGI_USB_CONFIG_LEN, 0, MGI_USB_NUM_IFS, 1, 0, 0x80,
+    50,                                             // Config
+#if MG_ENABLE_USB_SERIAL
+    8,  11,   0,    2,    2,  2,    1,  6,          // ACM association
+    9,  4,    0,    0,    1,  2,    2,  1,    6,    // ACM control interface
+    5,  0x24, 0,    0x20, 1,                        // CDC header
+    5,  0x24, 1,    0,    1,                        // Call management
+    4,  0x24, 2,    2,                              // ACM
+    5,  0x24, 6,    0,    1,                        // Union
+    7,  5,    0x83, 3,    16, 0,    16,             // Notification endpoint
+    9,  4,    1,    0,    2,  10,   0,  0,    0,    // Data interface
+    7,  5,    0x04, 2,    64, 0,    0,              // Data OUT
+    7,  5,    0x84, 2,    64, 0,    0,              // Data IN
+#endif
+#if MG_ENABLE_USB_ETHERNET
+    8, 11, MGI_USB_ETH_IF, 2, 2, 13, 0, 4,          // NCM association
+    9, 4, MGI_USB_ETH_IF, 0, 1, 2, 13, 0, 4,        // NCM control interface
+    5, 0x24, 0, 0x20, 1,                            // CDC header
+    5, 0x24, 6, MGI_USB_ETH_IF, MGI_USB_ETH_IF + 1, // Union
+    13, 0x24, 15, 5, 0, 0, 0, 0, 0xea,
+    5, 0, 0, 0,                                     // Eth, 1514 bytes
+    6, 0x24, 0x1a, 0, 1, 0x21,                      // NCM 1.0
+    7, 5, 0x81, 3, 16, 0, 16,                       // Notification endpoint
+    9, 4, MGI_USB_ETH_IF + 1, 0, 0, 10, 0, 1, 0,    // Data interface, off
+    9, 4, MGI_USB_ETH_IF + 1, 1, 2, 10, 0, 1, 0,    // Data interface, on
+    7, 5, 0x02, 2, 64, 0, 0,                        // Data OUT
+    7, 5, 0x82, 2, 64, 0, 0,                        // Data IN
+#endif
+};
+// clang-format on
+
+// Endpoint addresses, for CLEAR_FEATURE(ENDPOINT_HALT)
+static const uint8_t s_endpoints[] = {
+#if MG_ENABLE_USB_ETHERNET
+    0x81, 0x02, 0x82,
+#endif
+#if MG_ENABLE_USB_SERIAL
+    0x83, 0x04, 0x84,
+#endif
+};
+
+#if MG_ENABLE_USB_ETHERNET
+// Windows 11 binds its NCM driver through a Microsoft OS 2.0 compatible ID
+// clang-format off
+static const uint8_t s_ms_os_desc[] = {
+    10, 0, 0, 0, 0,   0,   3,   6,   46,  0,    // Set header, Windows 8.1+
+    8,  0, 1, 0, 0,   0,   36,  0,              // Configuration subset
+    8,  0, 2, 0, MGI_USB_ETH_IF, 0, 28, 0,      // Function subset, NCM
+    20, 0, 3, 0, 'W', 'I', 'N', 'N', 'C', 'M',  // Compatible ID
+    0,  0, 0, 0, 0,   0,   0,   0,   0,   0};
+// clang-format on
+static const uint8_t s_bos_desc[] = {
+    5,    15,   33,   0,    1,    28,   16,   5,    0,    0xdf,
+    0x60, 0xdd, 0xd8, 0x89, 0x45, 0xc7, 0x4c, 0x9c, 0xd2, 0x65,
+    0x9d, 0x9e, 0x64, 0x8a, 0x9f, 0,    0,    3,    6,    sizeof(s_ms_os_desc),
+    0,    1,    0};
+
+// GET_NTB_PARAMETERS reply: NTB16 only, same limits both ways
+static const uint8_t s_ntb_params[] = {
+    28, 0, 1,  0, MG_USB_NTB_SIZE & 255, MG_USB_NTB_SIZE >> 8, 0, 0, 4, 0, 0, 0,
+    4,  0, 0,  0, MG_USB_NTB_SIZE & 255, MG_USB_NTB_SIZE >> 8, 0, 0, 4, 0, 0, 0,
+    4,  0, 16, 0};
+
+// Link notifications: speed 12 Mbit/s both ways, connected, disconnected
+static const uint8_t s_speed[] = {
+    0xa1, 0x2a, 0, 0, MGI_USB_ETH_IF, 0, 8, 0,
+    0, 0x1b, 0xb7, 0, 0, 0x1b, 0xb7, 0};
+static const uint8_t s_up[] = {0xa1, 0, 1, 0, MGI_USB_ETH_IF, 0, 0, 0};
+static const uint8_t s_down[] = {0xa1, 0, 0, 0, MGI_USB_ETH_IF, 0, 0, 0};
+
+// Transfer block header for one frame: NTH16, NDP16 with one datagram at
+// offset 30, so that the IP header after the 14-byte Ethernet header lands
+// on a 4-byte boundary
+static const uint8_t s_nth[30] = {'N', 'C', 'M', 'H', 12,  0,   0,  0, 0, 0,
+                                  12,  0,   'N', 'C', 'M', '0', 16, 0, 0, 0,
+                                  30,  0,   0,   0,   0,   0,   0,  0, 0, 0};
+#endif
+
+// An IN transfer on an endpoint, sent a packet at a time
+struct mgi_usb_in {
+  const uint8_t *data;  // Bytes still to send
+  size_t left;          // How many
+  unsigned packets;     // Packets still to send: a short or empty one ends it
+  bool busy;            // A packet is waiting for the host
+};
+
+// The USB device. There is one
+static struct mgi_usb {
+  const struct mg_usb_hw *hw;  // Controller, NULL until mg_usb_init()
+  struct mgi_usb_in in[5];     // IN transfers, by endpoint
+  char serial[17];             // Serial number, from the controller
+  bool configured;             // Host has set the configuration
+  uint8_t buf[66];             // Generated control replies
+#if MG_ENABLE_USB_ETHERNET
+  struct mg_tcpip_if *ifp;       // Ethernet interface, NULL: serial only
+  bool alt;                      // Ethernet open: data interface setting 1
+  uint16_t filter, sequence;     // Host packet filter, next IN block number
+  uint32_t input_size;           // Largest IN block the host accepts
+  uint8_t notify;                // Pending link notifications
+  struct mg_queue txq;           // Transfer blocks for the host, see tx
+  char txq_buf[MG_USB_TX_SIZE];  // Its storage
+  uint8_t rx[MG_USB_NTB_SIZE];   // OUT transfer block being received
+  size_t rxlen;                  // How much of it arrived
+  bool discard;                  // It is too long: drop it
+#endif
+#if MG_ENABLE_USB_SERIAL
+  bool dtr;                   // Terminal open
+  uint8_t line[7];            // Serial line coding
+  char log[MG_USB_LOG_SIZE];  // Log ring
+  unsigned head, tail;        // Log ring write and read counters
+  char out[64];               // Log output being sent
+#endif
+} s_usb;
+
+// Send the next packet of the IN transfer on ep. False if it is over
+static bool mgi_usb_in_next(unsigned ep) {
+  struct mgi_usb_in *e = &s_usb.in[ep];
+  size_t n = e->left > 64 ? 64 : e->left;
+  if (e->packets == 0) return false;
+  s_usb.hw->in((enum mg_usb_ep) ep, e->data, n);
+  e->data += n, e->left -= n, e->packets--;
+  return true;
+}
+
+// Start an IN transfer. zlp: end a multiple of 64 bytes with an empty packet
+static void mgi_usb_in_start(unsigned ep, const void *data, size_t len,
+                             bool zlp) {
+  struct mgi_usb_in *e = &s_usb.in[ep];
+  e->data = (const uint8_t *) data, e->left = len;
+  e->packets = (unsigned) (len / 64 + (len % 64 || len == 0 || zlp));
+  e->busy = mgi_usb_in_next(ep);
+}
+
+// Cancel the transfers on ep
+static void mgi_usb_idle(unsigned ep) {
+  memset(&s_usb.in[ep], 0, sizeof(s_usb.in[ep]));
+#if MG_ENABLE_USB_ETHERNET
+  if (ep == MG_USB_EP_ETH_DATA) s_usb.rxlen = 0, s_usb.discard = false;
+#endif
+}
+
+// Unconfigured, on start, bus reset and SET_CONFIGURATION. Keeps the log
+static void mgi_usb_unconfigure(void) {
+#if MG_ENABLE_USB_SERIAL
+  static const uint8_t line[7] = {0, 0xc2, 1, 0, 0, 0, 8};  // 115200 8N1
+  s_usb.dtr = false;
+  memcpy(s_usb.line, line, sizeof(line));
+#endif
+#if MG_ENABLE_USB_ETHERNET
+  s_usb.alt = false, s_usb.filter = s_usb.sequence = 0, s_usb.notify = 0;
+  s_usb.input_size = MG_USB_NTB_SIZE;
+#endif
+  s_usb.configured = false;
+}
+
+// Build string descriptor i in s_usb.buf. Returns its length, 0 if none
+static int mgi_usb_string(unsigned i) {
+  static const char *strings[] = {NULL,        "Mongoose",     MGI_USB_PRODUCT,
+                                  NULL,        "USB Ethernet", NULL,
+                                  "USB Serial"};
+  const char *s = i < 7 ? strings[i] : NULL;
+  char tmp[33];  // Built strings: product name, host MAC
+  uint8_t *b = s_usb.buf;
+  size_t k, n;
+  if (i == 0) return b[0] = 4, b[1] = 3, b[2] = 9, b[3] = 4;
+  if (i == 2) {  // Serial's last 4 digits: tell devices apart
+    size_t len = strlen(s_usb.serial);
+    mg_snprintf(tmp, sizeof(tmp), "%s_%s", MGI_USB_PRODUCT,
+                s_usb.serial + (len > 4 ? len - 4 : 0));
+    s = tmp;
+  }
+  if (i == 3) s = s_usb.serial;
+#if MG_ENABLE_USB_ETHERNET
+  if (i == 5 && s_usb.ifp != NULL) {  // Host end: our MAC, first byte changed
+    uint8_t *m = s_usb.ifp->mac;
+    mg_snprintf(tmp, sizeof(tmp), "%02X%02X%02X%02X%02X%02X",
+                ((m[0] ^ 4) | 2) & ~1, m[1], m[2], m[3], m[4], m[5]);
+    s = tmp;
+  }
+#endif
+  if (s == NULL) return 0;
+  n = strlen(s) > 32 ? 32 : strlen(s);
+  memset(b, 0, sizeof(s_usb.buf));
+  for (k = 0; k < n; k++) b[2 + k * 2] = (uint8_t) s[k];
+  b[0] = (uint8_t) (2 + n * 2), b[1] = 3;
+  return b[0];
+}
+
+// Answer a control request r, its OUT data at r + 8. Returns -1 to stall,
+// else the IN reply length in *reply, 0 for status only
+static int mgi_usb_request(const uint8_t *r, const void **reply) {
+  unsigned value = MG_LOAD_LE16(r + 2), index = MG_LOAD_LE16(r + 4);
+  unsigned wlen = MG_LOAD_LE16(r + 6), i;
+  const void *d = s_usb.buf;
+  int n = 0;
+  switch ((r[0] << 8) | r[1]) {
+    case 0x8006:  // GET_DESCRIPTOR
+      if (value >> 8 == 1) d = s_device_desc, n = sizeof(s_device_desc);
+      if (value >> 8 == 2) d = s_config_desc, n = sizeof(s_config_desc);
+#if MG_ENABLE_USB_ETHERNET
+      if (value >> 8 == 15) d = s_bos_desc, n = sizeof(s_bos_desc);
+#endif
+      if (value >> 8 == 3) n = mgi_usb_string(value & 255);
+      if (n == 0) return -1;
+      break;
+    case 0x0005:  // SET_ADDRESS, applied by the controller
+      if (value > 127) return -1;
+      break;
+    case 0x0009:  // SET_CONFIGURATION
+      if (value > 1) return -1;
+      mgi_usb_unconfigure();
+      for (i = 1; i < 5; i++) mgi_usb_idle(i);
+      s_usb.configured = value == 1;
+      break;
+    case 0x8008:  // GET_CONFIGURATION
+      s_usb.buf[0] = s_usb.configured, n = 1;
+      break;
+    case 0x010b:  // SET_INTERFACE: only the Ethernet data interface has 1
+      if (index >= MGI_USB_NUM_IFS ||
+          value > (unsigned) (MG_ENABLE_USB_ETHERNET &&
+                              index == MG_USB_IF_ETH_DATA))
+        return -1;
+#if MG_ENABLE_USB_ETHERNET
+      if (index == MG_USB_IF_ETH_DATA) {
+        s_usb.alt = value == 1, s_usb.notify = 1;
+        // Directed and broadcast by default: Windows may not set a filter
+        if (s_usb.alt) s_usb.filter = 0x0c;
+        mgi_usb_idle(MG_USB_EP_ETH_DATA);
+      }
+#endif
+      break;
+    case 0x810a:  // GET_INTERFACE
+      s_usb.buf[0] = 0, n = 1;
+#if MG_ENABLE_USB_ETHERNET
+      if (index == MG_USB_IF_ETH_DATA) s_usb.buf[0] = s_usb.alt;
+#endif
+      break;
+#if MG_ENABLE_USB_ETHERNET
+    case 0xa183:  // GET_NTB_FORMAT: NTB16
+#endif
+    case 0x8000:  // GET_STATUS: device, interface, endpoint
+    case 0x8100:
+    case 0x8200:
+      s_usb.buf[0] = s_usb.buf[1] = 0, n = 2;
+      break;
+    case 0x0201:  // CLEAR_FEATURE(ENDPOINT_HALT), applied by the controller
+      if (value || index > 255 ||
+          !memchr(s_endpoints, (int) index, sizeof(s_endpoints)))
+        return -1;
+      break;
+#if MG_ENABLE_USB_ETHERNET
+    case 0xc001:  // Microsoft OS 2.0 descriptor set
+      if (index != 7) return -1;
+      d = s_ms_os_desc, n = sizeof(s_ms_os_desc);
+      break;
+    case 0x2143:  // SET_ETHERNET_PACKET_FILTER
+      s_usb.filter = (uint16_t) value;
+      break;
+    case 0xa180:  // GET_NTB_PARAMETERS
+      d = s_ntb_params, n = sizeof(s_ntb_params);
+      break;
+    case 0x2184:  // SET_NTB_FORMAT: NTB16 only
+      if (value) return -1;
+      break;
+    case 0xa185:  // GET_NTB_INPUT_SIZE, one datagram per block
+      memset(s_usb.buf, 0, 8);
+      MG_STORE_LE32(s_usb.buf, s_usb.input_size);
+      s_usb.buf[4] = 1, n = 8;
+      break;
+    case 0x2186:  // SET_NTB_INPUT_SIZE
+      if ((wlen != 4 && wlen != 8) || MG_LOAD_LE32(r + 8) < 2048 ||
+          MG_LOAD_LE32(r + 8) > 65535)
+        return -1;
+      s_usb.input_size = MG_LOAD_LE32(r + 8);
+      if (s_usb.input_size > MG_USB_NTB_SIZE)
+        s_usb.input_size = MG_USB_NTB_SIZE;
+      break;
+#endif
+#if MG_ENABLE_USB_SERIAL
+    case 0xa121:  // GET_LINE_CODING
+      d = s_usb.line, n = sizeof(s_usb.line);
+      break;
+    case 0x2120:  // SET_LINE_CODING
+      if (wlen != sizeof(s_usb.line)) return -1;
+      memcpy(s_usb.line, r + 8, sizeof(s_usb.line));
+      break;
+    case 0x2122:  // SET_CONTROL_LINE_STATE
+      s_usb.dtr = value & 1;
+      break;
+    case 0x2123:  // SEND_BREAK
+      break;
+#endif
+    default:
+      return -1;
+  }
+  *reply = d;
+  return n > (int) wlen ? (int) wlen : n;
+}
+
+#if MG_ENABLE_USB_ETHERNET
+// Queue the frames of a received transfer block to the TCP/IP stack.
+// Offsets come from the host: bound every datagram by the block, and follow
+// at most 16 datagram tables so that a cyclic chain cannot loop forever
+static void mgi_usb_decode(const uint8_t *p, size_t len) {
+  size_t block, ndp, end, i, ofs, n, tables = 0;
+  if (s_usb.ifp == NULL || len < 12 || MG_LOAD_LE32(p) != 0x484d434e) return;
+  block = MG_LOAD_LE16(p + 8), ndp = MG_LOAD_LE16(p + 10);
+  if (block > len) return;
+  while (ndp && tables++ < 16 && ndp + 16 <= block &&
+         MG_LOAD_LE32(p + ndp) == 0x304d434e) {  // "NCM0"
+    end = ndp + MG_LOAD_LE16(p + ndp + 4);
+    for (i = ndp + 8; i + 4 <= end && end <= block; i += 4) {
+      ofs = MG_LOAD_LE16(p + i), n = MG_LOAD_LE16(p + i + 2);
+      if (ofs == 0 || n == 0) break;
+      if (n >= 14 && n <= 1514 && ofs + n <= block)
+        mg_tcpip_qwrite((void *) (p + ofs), n, s_usb.ifp);
+    }
+    ndp = MG_LOAD_LE16(p + ndp + 6);
+  }
+}
+
+// If the Ethernet IN endpoint is idle, start sending the first queued
+// transfer block. It stays queued until sent. Drop blocks the host cannot
+// take now: the link closed, or it lowered its block size
+static void mgi_usb_tx_next(void) {
+  char *block;
+  size_t len;
+  while (!s_usb.in[MG_USB_EP_ETH_DATA].busy &&
+         (len = mg_queue_next(&s_usb.txq, &block)) > 0) {
+    if (s_usb.alt && s_usb.filter && len <= s_usb.input_size) {
+      mgi_usb_in_start(MG_USB_EP_ETH_DATA, block, len, len < s_usb.input_size);
+    } else {
+      mg_queue_del(&s_usb.txq, len);
+    }
+  }
+}
+#endif
+
+#if MG_ENABLE_USB_SERIAL
+// Log output function: keep the latest MG_USB_LOG_SIZE characters
+static void mgi_usb_log(char ch, void *arg) {
+  if (s_usb.head - s_usb.tail >= MG_USB_LOG_SIZE) s_usb.tail++;
+  s_usb.log[s_usb.head++ % MG_USB_LOG_SIZE] = ch;
+  (void) arg;
+}
+#endif
+
+// Controller events, see enum mg_usb_ev
+static int mgi_usb_event(enum mg_usb_ev ev, enum mg_usb_ep ep, void *buf,
+                         size_t len) {
+  const uint8_t *p = (const uint8_t *) buf;
+  unsigned i;
+  if (ev == MG_USB_EV_RESET) {
+    mgi_usb_unconfigure();
+    for (i = 0; i < 5; i++) mgi_usb_idle(i);
+  } else if (ev == MG_USB_EV_SETUP) {
+    const void *reply;
+    unsigned wlen = len < 8 ? 0 : MG_LOAD_LE16(p + 6);
+    int n;
+    mgi_usb_idle(MG_USB_EP_CTL);  // A SETUP ends the previous transfer
+    if (len < 8 || (!(p[0] & 0x80) && len < 8 + wlen)) return -1;
+    if ((n = mgi_usb_request(p, &reply)) < 0) return -1;
+    if (!(p[0] & 0x80) || wlen == 0) return 0;
+    mgi_usb_in_start(MG_USB_EP_CTL, reply, (size_t) n, n < (int) wlen);
+    return 1;
+  } else if (ev == MG_USB_EV_IN && s_usb.in[ep].busy) {
+    s_usb.in[ep].busy = mgi_usb_in_next(ep);
+#if MG_ENABLE_USB_ETHERNET
+    if (ep == MG_USB_EP_ETH_DATA && !s_usb.in[ep].busy) {
+      mg_queue_del(&s_usb.txq, mg_queue_next(&s_usb.txq, NULL));  // Sent
+      mgi_usb_tx_next();
+    }
+#endif
+    return s_usb.in[ep].busy;
+#if MG_ENABLE_USB_ETHERNET
+  } else if (ev == MG_USB_EV_OUT && ep == MG_USB_EP_ETH_DATA) {
+    // Add the packet to the transfer block. At the advertised maximum OUT
+    // size, the host need not send a ZLP. Other blocks end with a short
+    // packet, possibly empty
+    if (!s_usb.discard && s_usb.rxlen + len <= sizeof(s_usb.rx)) {
+      memcpy(s_usb.rx + s_usb.rxlen, buf, len);
+      s_usb.rxlen += len;
+    } else {
+      s_usb.discard = true;
+    }
+    if (len < 64 || s_usb.rxlen == sizeof(s_usb.rx)) {
+      if (!s_usb.discard) mgi_usb_decode(s_usb.rx, s_usb.rxlen);
+      s_usb.rxlen = 0, s_usb.discard = false;
+    }
+#endif
+  }
+  return 0;
+}
+
+bool mg_usb_init(struct mg_tcpip_if *ifp, const struct mg_usb_hw *hw) {
+  if (s_usb.hw == NULL) {
+    s_usb.hw = hw;
+    mgi_usb_unconfigure();
+#if MG_ENABLE_USB_ETHERNET
+    mg_queue_init(&s_usb.txq, s_usb.txq_buf, sizeof(s_usb.txq_buf));
+#endif
+#if MG_ENABLE_USB_SERIAL
+    mg_log_set_fn(mgi_usb_log, NULL);  // Log to the USB serial port
+#endif
+    hw->init(s_usb.serial);
+  }
+#if MG_ENABLE_USB_ETHERNET
+  if (ifp != NULL) s_usb.ifp = ifp;
+#else
+  (void) ifp;
+#endif
+  return true;
+}
+
+size_t mg_usb_tx(const void *buf, size_t len, struct mg_tcpip_if *ifp) {
+#if MG_ENABLE_USB_ETHERNET
+  // Queue the frame wrapped in its transfer block, ready to send
+  size_t n = sizeof(s_nth) + len;
+  char *p;
+  if (!s_usb.alt || !s_usb.filter || len < 14 || len > 1514) return 0;
+  if (mg_queue_next(&s_usb.txq, NULL) == 0) {
+    mg_queue_init(&s_usb.txq, s_usb.txq.buf, s_usb.txq.size);  // Unwrap
+  }
+  if (mg_queue_book(&s_usb.txq, &p, n) < n) {
+    ifp->nerr++;  // Queue full: the host is not reading
+    return 0;
+  }
+  memcpy(p, s_nth, sizeof(s_nth));
+  MG_STORE_LE16(p + 6, s_usb.sequence);
+  s_usb.sequence++;
+  MG_STORE_LE16(p + 8, n);
+  MG_STORE_LE16(p + 22, len);
+  memcpy(p + sizeof(s_nth), buf, len);
+  mg_queue_add(&s_usb.txq, n);
+  mgi_usb_tx_next();
+  return len;
+#else
+  (void) ifp, (void) buf, (void) len;
+  return 0;
+#endif
+}
+
+bool mg_usb_poll(struct mg_tcpip_if *ifp, bool s1) {
+  (void) ifp;
+  if (s_usb.hw == NULL) return false;  // mg_usb_init() not called yet
+  s_usb.hw->poll(mgi_usb_event);
+#if MG_ENABLE_USB_SERIAL
+  if (s_usb.configured && s_usb.dtr && !s_usb.in[MG_USB_EP_SER_DATA].busy) {
+    size_t n = 0;
+    while (n < sizeof(s_usb.out) && s_usb.tail != s_usb.head) {
+      s_usb.out[n++] = s_usb.log[s_usb.tail++ % MG_USB_LOG_SIZE];
+    }
+    if (n > 0) mgi_usb_in_start(MG_USB_EP_SER_DATA, s_usb.out, n, true);
+  }
+#endif
+#if MG_ENABLE_USB_ETHERNET
+  if (s_usb.notify && !s_usb.in[MG_USB_EP_ETH_EV].busy) {
+    // Link notifications: the speed first if the link is up, then the state
+    if (s_usb.notify == 1 && s_usb.alt) {
+      s_usb.notify = 2;
+      mgi_usb_in_start(MG_USB_EP_ETH_EV, s_speed, sizeof(s_speed), false);
+    } else {
+      s_usb.notify = 0;
+      mgi_usb_in_start(MG_USB_EP_ETH_EV, s_usb.alt ? s_up : s_down,
+                       sizeof(s_up), false);
+    }
+  }
+  mgi_usb_tx_next();
+  return s1 && s_usb.alt && s_usb.filter;
+#else
+  (void) s1;
+  return false;
+#endif
+}
+
+#endif
+
+#ifdef MG_ENABLE_LINES
+#line 1 "src/drivers/usb_dwc2.c"
+#endif
+
+
+
+
+
+
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) && \
+    MG_ENABLE_DRIVER_USB_DWC2 &&                    \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+
+// DWC2 device controller, polled: no interrupt handler, no DMA. Received
+// packets come through one shared RX FIFO, each IN endpoint has a TX FIFO of
+// its own. Register layout: STM32 reference manuals, OTG chapter.
+
+#ifndef MG_USB_DWC2_BASE
+#error "MG_ENABLE_DRIVER_USB_DWC2 needs MG_USB_DWC2_BASE, the core's address"
+#endif
+#ifndef MG_USB_DWC2_ULPI
+#define MG_USB_DWC2_ULPI 0
+#endif
+#ifndef MG_USB_DWC2_UTMI
+#define MG_USB_DWC2_UTMI 0
+#endif
+#if MG_USB_DWC2_ULPI && MG_USB_DWC2_UTMI
+#error "MG_USB_DWC2_ULPI and MG_USB_DWC2_UTMI: choose one PHY"
+#endif
+#define MGI_DWC2_HS_PHY (MG_USB_DWC2_ULPI || MG_USB_DWC2_UTMI)  // At full speed
+
+// Register at offset off
+#define MGI_DWC2(off) \
+  (*(volatile uint32_t *) ((uintptr_t) (MG_USB_DWC2_BASE) + (off)))
+#define MGI_DWC2_GOTGCTL MGI_DWC2(0x000)
+#define MGI_DWC2_GUSBCFG MGI_DWC2(0x00c)
+#define MGI_DWC2_GRSTCTL MGI_DWC2(0x010)
+#define MGI_DWC2_GINTSTS MGI_DWC2(0x014)
+#define MGI_DWC2_GRXSTSP MGI_DWC2(0x020)
+#define MGI_DWC2_GRXFSIZ MGI_DWC2(0x024)
+#define MGI_DWC2_DIEPTXF0 MGI_DWC2(0x028)
+#define MGI_DWC2_GCCFG MGI_DWC2(0x038)
+#define MGI_DWC2_GSNPSID MGI_DWC2(0x040)
+#define MGI_DWC2_DIEPTXF(n) MGI_DWC2(0x100 + 4 * (n))  // n: 1..
+#define MGI_DWC2_DCFG MGI_DWC2(0x800)
+#define MGI_DWC2_DCTL MGI_DWC2(0x804)
+#define MGI_DWC2_DIEPMSK MGI_DWC2(0x810)
+#define MGI_DWC2_DOEPMSK MGI_DWC2(0x814)
+#define MGI_DWC2_DAINT MGI_DWC2(0x818)
+#define MGI_DWC2_DAINTMSK MGI_DWC2(0x81c)
+#define MGI_DWC2_DIEPCTL(n) MGI_DWC2(0x900 + 0x20 * (n))
+#define MGI_DWC2_DIEPINT(n) MGI_DWC2(0x908 + 0x20 * (n))
+#define MGI_DWC2_DIEPTSIZ(n) MGI_DWC2(0x910 + 0x20 * (n))
+#define MGI_DWC2_DOEPCTL(n) MGI_DWC2(0xb00 + 0x20 * (n))
+#define MGI_DWC2_DOEPINT(n) MGI_DWC2(0xb08 + 0x20 * (n))
+#define MGI_DWC2_DOEPTSIZ(n) MGI_DWC2(0xb10 + 0x20 * (n))
+#define MGI_DWC2_PCGCCTL MGI_DWC2(0xe00)
+#define MGI_DWC2_FIFO(n) MGI_DWC2(0x1000 * ((n) + 1))
+
+// Endpoint control bits, DIEPCTL and DOEPCTL
+#define MGI_DWC2_USBAEP MG_BIT(15)  // Active
+#define MGI_DWC2_STALL MG_BIT(21)
+#define MGI_DWC2_CNAK MG_BIT(26)
+#define MGI_DWC2_SNAK MG_BIT(27)
+#define MGI_DWC2_SD0PID MG_BIT(28)  // Next packet is DATA0
+#define MGI_DWC2_EPDIS MG_BIT(30)
+#define MGI_DWC2_EPENA MG_BIT(31)
+
+// FIFOs, in 32-bit words: RX first, then a packet's room per IN endpoint.
+// 208 words in all, so it fits a full-speed core's 320
+#define MGI_DWC2_RX_WORDS 128
+
+// usb.c's event handler, see mg_usb_hw::poll()
+#define MGI_DWC2_FN int (*fn)(enum mg_usb_ev, enum mg_usb_ep, void *, size_t)
+
+static uint32_t s_mgi_dwc2_pkt[64 / 4];  // A received packet
+static uint8_t s_mgi_dwc2_req[16];       // SETUP packet, then its OUT data
+static size_t s_mgi_dwc2_req_len;        // OUT data received so far
+static bool s_mgi_dwc2_req_out;          // Waiting for that OUT data stage
+
+// Wait until the mask bits of reg are set, or clear. Bounded
+static void mgi_dwc2_wait(volatile uint32_t *reg, uint32_t mask, bool set) {
+  unsigned i;
+  for (i = 0; ((*reg & mask) != 0) != set && i < 1000000; i++) (void) 0;
+}
+
+// Flush the TX FIFO of endpoint n, 0x10: all of them
+static void mgi_dwc2_flush_tx(unsigned n) {
+  MGI_DWC2_GRSTCTL = MG_BIT(5) | (n << 6);  // TXFFLSH, TXFNUM
+  mgi_dwc2_wait(&MGI_DWC2_GRSTCTL, MG_BIT(5), false);
+}
+
+// mg_usb_hw::in(): load one packet, then let the endpoint send it
+static void mgi_dwc2_in(enum mg_usb_ep ep, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *) buf;
+  size_t i, k;
+  MGI_DWC2_DIEPTSIZ(ep) = MG_BIT(19) | (uint32_t) len;  // One packet
+  MGI_DWC2_DIEPCTL(ep) |= MGI_DWC2_CNAK | MGI_DWC2_EPENA;
+  for (i = 0; i < len; i += 4) {
+    uint32_t w = 0;
+    for (k = 0; k < 4 && i + k < len; k++) w |= (uint32_t) p[i + k] << (8 * k);
+    MGI_DWC2_FIFO(ep) = w;
+  }
+}
+
+// Stop an IN transfer on endpoint ep, and empty its TX FIFO
+static void mgi_dwc2_in_stop(unsigned ep) {
+  if (MGI_DWC2_DIEPCTL(ep) & MGI_DWC2_EPENA) {
+    MGI_DWC2_DIEPCTL(ep) |= MGI_DWC2_SNAK;
+    mgi_dwc2_wait(&MGI_DWC2_DIEPINT(ep), MG_BIT(6), true);  // INEPNE
+    MGI_DWC2_DIEPCTL(ep) |= MGI_DWC2_EPDIS;
+    mgi_dwc2_wait(&MGI_DWC2_DIEPINT(ep), MG_BIT(1), true);  // EPDISD
+    MGI_DWC2_DIEPINT(ep) = MG_BIT(1);
+  }
+  mgi_dwc2_flush_tx(ep);
+}
+
+// Let OUT endpoint ep take one packet. Endpoint 0 also takes SETUPs
+static void mgi_dwc2_arm(unsigned ep) {
+  MGI_DWC2_DOEPTSIZ(ep) = (ep == 0 ? 3UL << 29 : 0) | MG_BIT(19) | 64;
+  MGI_DWC2_DOEPCTL(ep) |= MGI_DWC2_CNAK | MGI_DWC2_EPENA;
+}
+
+// Endpoint ep active, idle, DATA0 next. type: 2 bulk, 3 interrupt. out:
+// also its OUT direction, ready to receive
+static void mgi_dwc2_open(unsigned ep, uint32_t type, bool out) {
+  uint32_t ctl = 64 | MGI_DWC2_USBAEP | (type << 18) | MGI_DWC2_SD0PID;
+  mgi_dwc2_in_stop(ep);
+  MGI_DWC2_DIEPCTL(ep) = ctl | (ep << 22) | MGI_DWC2_SNAK;  // Own TX FIFO
+  if (out) {
+    MGI_DWC2_DOEPCTL(ep) = ctl;
+    mgi_dwc2_arm(ep);
+  }
+}
+
+// Stall endpoint 0, until the next SETUP
+static void mgi_dwc2_stall(void) {
+  MGI_DWC2_DIEPCTL(0) |= MGI_DWC2_STALL;
+  MGI_DWC2_DOEPCTL(0) |= MGI_DWC2_STALL;
+}
+
+// USB reset: address 0, endpoints off, FIFOs laid out again
+static void mgi_dwc2_bus_reset(void) {
+  unsigned ep;
+  for (ep = 0; ep < 5; ep++) {
+    MGI_DWC2_DOEPCTL(ep) |= MGI_DWC2_SNAK;
+    if (ep > 0) MGI_DWC2_DOEPCTL(ep) &= ~MGI_DWC2_USBAEP;
+    if (ep > 0) MGI_DWC2_DIEPCTL(ep) &= ~MGI_DWC2_USBAEP;
+    mgi_dwc2_in_stop(ep);
+  }
+  MGI_DWC2_DAINTMSK = 0x1f;           // IN endpoints 0-4: transfer complete
+  MGI_DWC2_DIEPMSK = MG_BIT(0);       // XFRC
+  MGI_DWC2_DOEPMSK = MG_BIT(3) | 1U;  // STUP, XFRC
+  MGI_DWC2_GRSTCTL = MG_BIT(4);       // RXFFLSH
+  mgi_dwc2_wait(&MGI_DWC2_GRSTCTL, MG_BIT(4), false);
+  MGI_DWC2_GRXFSIZ = MGI_DWC2_RX_WORDS;
+  MGI_DWC2_DIEPTXF0 = (16UL << 16) | MGI_DWC2_RX_WORDS;
+  for (ep = 1; ep < 5; ep++) {
+    MGI_DWC2_DIEPTXF(ep) = (16UL << 16) | (MGI_DWC2_RX_WORDS + 16 * ep);
+  }
+  MGI_DWC2_DCFG &= ~(0x7fUL << 4);  // Address 0
+  MGI_DWC2_DIEPCTL(0) &= ~3UL;      // Endpoint 0: 64-byte packets
+  MGI_DWC2_DOEPCTL(0) &= ~3UL;
+  MGI_DWC2_DOEPTSIZ(0) = 3UL << 29;  // Up to 3 SETUPs in a row
+  s_mgi_dwc2_req_out = false;
+}
+
+// A complete control request: usb.c answers it, then the controller follows
+static void mgi_dwc2_request(MGI_DWC2_FN) {
+  uint8_t *r = s_mgi_dwc2_req;
+  size_t out = (r[0] & 0x80) ? 0 : MG_LOAD_LE16(r + 6);  // OUT data stage
+  int res = fn(MG_USB_EV_SETUP, MG_USB_EP_CTL, r, 8 + out);
+  if (res < 0) {
+    mgi_dwc2_stall();
+    return;
+  }
+  switch ((r[0] << 8) | r[1]) {
+    case 0x0005:  // SET_ADDRESS: the new address goes before the status stage
+      MGI_DWC2_DCFG =
+          (MGI_DWC2_DCFG & ~(0x7fUL << 4)) | ((uint32_t) (r[2] & 0x7f) << 4);
+      break;
+    case 0x0009:  // SET_CONFIGURATION
+      if (r[2] != 1) break;
+#if MG_ENABLE_USB_ETHERNET
+      mgi_dwc2_open(MG_USB_EP_ETH_EV, 3, false);
+      mgi_dwc2_open(MG_USB_EP_ETH_DATA, 2, true);
+#endif
+#if MG_ENABLE_USB_SERIAL
+      mgi_dwc2_open(MG_USB_EP_SER_EV, 3, false);
+      mgi_dwc2_open(MG_USB_EP_SER_DATA, 2, true);
+#endif
+      break;
+#if MG_ENABLE_USB_ETHERNET
+    case 0x010b:  // SET_INTERFACE: Ethernet data endpoints back to DATA0
+      if (r[4] == MG_USB_IF_ETH_DATA) {
+        mgi_dwc2_open(MG_USB_EP_ETH_DATA, 2, r[2] == 1);
+      }
+      break;
+#endif
+    case 0x0201:  // CLEAR_FEATURE(ENDPOINT_HALT)
+      if (r[4] & 0x80) {
+        MGI_DWC2_DIEPCTL(r[4] & 15) =
+            (MGI_DWC2_DIEPCTL(r[4] & 15) & ~MGI_DWC2_STALL) | MGI_DWC2_SD0PID;
+      } else {
+        MGI_DWC2_DOEPCTL(r[4] & 15) =
+            (MGI_DWC2_DOEPCTL(r[4] & 15) & ~MGI_DWC2_STALL) | MGI_DWC2_SD0PID;
+      }
+      break;
+  }
+  if (res == 0) mgi_dwc2_in(MG_USB_EP_CTL, NULL, 0);  // Status stage
+}
+
+// A SETUP packet: run it, or first receive its OUT data stage
+static void mgi_dwc2_setup(MGI_DWC2_FN) {
+  uint8_t *r = s_mgi_dwc2_req;
+  unsigned wlen = MG_LOAD_LE16(r + 6);
+  mgi_dwc2_in_stop(0);  // A SETUP ends the previous control transfer
+  s_mgi_dwc2_req_out = false;
+  if ((r[0] & 0x80) || wlen == 0) {
+    mgi_dwc2_request(fn);
+  } else if (wlen > sizeof(s_mgi_dwc2_req) - 8) {
+    mgi_dwc2_stall();
+  } else {
+    s_mgi_dwc2_req_out = true, s_mgi_dwc2_req_len = 0;
+    mgi_dwc2_arm(0);
+  }
+}
+
+// One entry of the RX FIFO: a SETUP, OUT data, or the end of either
+static void mgi_dwc2_rx(MGI_DWC2_FN) {
+  uint32_t st = MGI_DWC2_GRXSTSP, i;
+  unsigned ep = st & 15, kind = (st >> 17) & 15;
+  size_t n = (st >> 4) & 0x7ff;
+  uint8_t *r = s_mgi_dwc2_req;
+  for (i = 0; i < (n + 3) / 4; i++) {  // Take the packet off the FIFO
+    uint32_t w = MGI_DWC2_FIFO(0);
+    if (i < sizeof(s_mgi_dwc2_pkt) / 4) s_mgi_dwc2_pkt[i] = w;
+  }
+  if (n > sizeof(s_mgi_dwc2_pkt)) n = sizeof(s_mgi_dwc2_pkt);
+  if (kind == 6) {  // SETUP packet
+    memcpy(r, s_mgi_dwc2_pkt, 8);
+  } else if (kind == 4) {  // SETUP stage done
+    MGI_DWC2_DOEPTSIZ(0) |= 3UL << 29;
+    MGI_DWC2_DOEPINT(0) = MG_BIT(3);  // STUP
+    mgi_dwc2_setup(fn);
+  } else if (kind == 2 && ep == 0 && s_mgi_dwc2_req_out) {  // Control OUT
+    size_t room = sizeof(s_mgi_dwc2_req) - 8 - s_mgi_dwc2_req_len;
+    memcpy(r + 8 + s_mgi_dwc2_req_len, s_mgi_dwc2_pkt, n < room ? n : room);
+    s_mgi_dwc2_req_len += n;
+#if MG_ENABLE_USB_ETHERNET
+  } else if (kind == 2 && ep == MG_USB_EP_ETH_DATA) {
+    fn(MG_USB_EV_OUT, MG_USB_EP_ETH_DATA, s_mgi_dwc2_pkt, n);
+#endif
+  } else if (kind == 3 && ep == 0 && s_mgi_dwc2_req_out) {  // OUT stage done
+    s_mgi_dwc2_req_out = false;
+    if (s_mgi_dwc2_req_len != MG_LOAD_LE16(r + 6)) {
+      mgi_dwc2_stall();
+    } else {
+      mgi_dwc2_request(fn);
+    }
+  } else if (kind == 3 && ep != 0) {  // An OUT packet taken: take the next
+    mgi_dwc2_arm(ep);                 // Serial input is dropped
+  }
+}
+
+// mg_usb_hw::poll()
+static void mgi_dwc2_poll(MGI_DWC2_FN) {
+  uint32_t sts = MGI_DWC2_GINTSTS;
+  if (sts & MG_BIT(12)) {  // USBRST
+    MGI_DWC2_GINTSTS = MG_BIT(12);
+    mgi_dwc2_bus_reset();
+    fn(MG_USB_EV_RESET, MG_USB_EP_CTL, NULL, 0);
+  }
+  if (sts & MG_BIT(13)) MGI_DWC2_GINTSTS = MG_BIT(13);   // ENUMDNE
+  while (MGI_DWC2_GINTSTS & MG_BIT(4)) mgi_dwc2_rx(fn);  // RXFLVL
+  if (sts & MG_BIT(18)) {                                // IEPINT
+    uint32_t daint = MGI_DWC2_DAINT;
+    unsigned ep;
+    for (ep = 0; ep < 5; ep++) {
+      uint32_t ints;
+      if (!(daint & MG_BIT(ep))) continue;
+      ints = MGI_DWC2_DIEPINT(ep);
+      MGI_DWC2_DIEPINT(ep) = ints;
+      if (!(ints & 1U)) continue;  // XFRC: the packet went out
+      if (!fn(MG_USB_EV_IN, (enum mg_usb_ep) ep, NULL, 0) && ep == 0 &&
+          (s_mgi_dwc2_req[0] & 0x80) && MG_LOAD_LE16(s_mgi_dwc2_req + 6)) {
+        mgi_dwc2_arm(0);  // IN data stage over: the host's OUT status stage
+      }
+    }
+  }
+}
+
+// Core soft reset. From core v4.20a, the reset done bit says when it is over
+static void mgi_dwc2_core_reset(void) {
+  bool done_bit = (MGI_DWC2_GSNPSID & 0xffff) >= 0x420a;
+  mgi_dwc2_wait(&MGI_DWC2_GRSTCTL, MG_BIT(31), true);  // AHBIDL
+  MGI_DWC2_GRSTCTL |= 1U;                              // CSRST
+  if (done_bit) {
+    mgi_dwc2_wait(&MGI_DWC2_GRSTCTL, MG_BIT(29), true);
+    MGI_DWC2_GRSTCTL = (MGI_DWC2_GRSTCTL & ~1U) | MG_BIT(29);
+  } else {
+    mgi_dwc2_wait(&MGI_DWC2_GRSTCTL, 1U, false);
+  }
+  mgi_dwc2_wait(&MGI_DWC2_GRSTCTL, MG_BIT(31), true);
+}
+
+// mg_usb_hw::init(): the serial number, the core as a full-speed device,
+// then attach
+static void mgi_dwc2_start(char serial[17]) {
+#if defined(UID_BASE)  // STM32: from the 96-bit unique ID
+  const volatile uint32_t *uid = (const volatile uint32_t *) UID_BASE;
+  uint32_t id[2] = {uid[0] ^ uid[2], uid[1]};
+  mg_snprintf(serial, 17, "%M", mg_print_hex, (int) sizeof(id), (uint8_t *) id);
+#else
+  mg_snprintf(serial, 17, "%s", "0000000000000000");
+#endif
+#if MG_USB_DWC2_ULPI  // 8-bit single data rate, internal VBUS indicator
+  MGI_DWC2_GUSBCFG =
+      (MGI_DWC2_GUSBCFG & ~(MG_BIT(3) | MG_BIT(6) | MG_BIT(7) | MG_BIT(17) |
+                            MG_BIT(19) | MG_BIT(20) | MG_BIT(21))) |
+      MG_BIT(4);  // ULPI
+#elif MG_USB_DWC2_UTMI
+  // The core's own high-speed PHY: UTMI, not ULPI or full-speed; no TSDPS
+  MGI_DWC2_GUSBCFG &= ~(MG_BIT(4) | MG_BIT(6) | MG_BIT(22));
+#else
+  MGI_DWC2_GUSBCFG |= MG_BIT(6);  // The core's own full-speed PHY
+#endif
+#ifdef MG_USB_DWC2_GCCFG
+  MGI_DWC2_GCCFG = MG_USB_DWC2_GCCFG;
+#endif
+  mgi_dwc2_core_reset();
+#ifdef MG_USB_DWC2_GCCFG
+  MGI_DWC2_GCCFG = MG_USB_DWC2_GCCFG;
+#endif
+  // Turnaround time: 9 for a high-speed PHY, 6 for a fast AHB otherwise.
+  // Timeout calibration: the maximum. Then device mode, which takes a while
+  MGI_DWC2_GUSBCFG = (MGI_DWC2_GUSBCFG & ~((0xfUL << 10) | 7U | MG_BIT(29))) |
+                     ((MGI_DWC2_HS_PHY ? 9UL : 6UL) << 10) | 7U | MG_BIT(30);
+  mgi_dwc2_wait(&MGI_DWC2_GINTSTS, 1U, false);  // CMOD: device mode
+  MGI_DWC2_PCGCCTL = 0;                         // PHY clock on
+  // Full speed, on a high-speed PHY (DSPD 1) or the core's own full-speed
+  // one (DSPD 3). Stall a non-empty status stage. XCVRDLY: some ULPI PHYs
+  // need it to chirp
+  MGI_DWC2_DCFG = (MGI_DWC2_DCFG & ~3U) | MG_BIT(2) |
+                  (MGI_DWC2_HS_PHY ? 1U : 3U) |
+                  (MG_USB_DWC2_ULPI ? MG_BIT(14) : 0U);
+  MGI_DWC2_DCTL |= MG_BIT(1);  // SDIS: detached while setting up
+  // No VBUS sensing: B-session valid, always
+  MGI_DWC2_GOTGCTL = (MGI_DWC2_GOTGCTL & ~MG_BIT(4)) | MG_BIT(6) | MG_BIT(7);
+  MGI_DWC2_GINTSTS = 0xffffffff;
+  mgi_dwc2_flush_tx(0x10);
+  mgi_dwc2_bus_reset();
+  MGI_DWC2_DCTL &= ~MG_BIT(1);  // Attach
+}
+
+const struct mg_usb_hw mg_usb_hw_dwc2 = {mgi_dwc2_start, mgi_dwc2_poll,
+                                         mgi_dwc2_in};
+
+#if MG_ENABLE_USB_ETHERNET
+static bool mgi_dwc2_init(struct mg_tcpip_if *ifp) {
+  return mg_usb_init(ifp, &mg_usb_hw_dwc2);
+}
+
+struct mg_tcpip_driver mg_tcpip_driver_usb_dwc2 = {mgi_dwc2_init, mg_usb_tx,
+                                                   NULL, mg_usb_poll};
+#endif
+
+#endif
+
+#ifdef MG_ENABLE_LINES
+#line 1 "src/drivers/usb_nrf52.c"
+#endif
+
+
+
+
+
+
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) && \
+    MG_ENABLE_DRIVER_USB_NRF52 &&                   \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+#include <nrf.h>
+
+// nRF52840 USB device controller, polled, full speed. Endpoint buffers are
+// inside the controller: EasyDMA moves each packet between them and RAM,
+// and reads RAM only, so every packet goes through s_mgi_usb_nrf52_pkt. The
+// controller handles SET_ADDRESS by itself. Errata workarounds follow
+// Nordic's nrfx_usbd.c: 171, 187 when enabling, 199 around each DMA
+
+#define MGI_USB_NRF52_ERRATA_199 (*(volatile uint32_t *) 0x40027c1c)
+
+// usb.c's event handler, see mg_usb_hw::poll()
+#define MGI_USB_NRF52_FN \
+  int (*fn)(enum mg_usb_ev, enum mg_usb_ep, void *, size_t)
+
+static uint32_t s_mgi_usb_nrf52_pkt[64 / 4];  // One packet in RAM
+static uint8_t s_mgi_usb_nrf52_req[16];       // SETUP packet, then its OUT data
+
+// Write an undocumented register the way Nordic's errata workarounds do
+static void mgi_usb_nrf52_errata(uint32_t addr, uint32_t value) {
+  volatile uint32_t *unlock = (volatile uint32_t *) 0x4006ec00;
+  bool locked = *unlock == 0;
+  if (locked) *unlock = 0x9375;
+  *(volatile uint32_t *) addr = value;
+  if (locked) *unlock = 0x9375;
+}
+
+// Run one EasyDMA transfer and wait for its end event
+static void mgi_usb_nrf52_dma(volatile uint32_t *task, volatile uint32_t *end) {
+  unsigned i;
+  *end = 0;
+  MGI_USB_NRF52_ERRATA_199 = 0x82;
+  *task = 1;
+  for (i = 0; *end == 0 && i < 100000; i++) (void) 0;  // Microseconds
+  *end = 0;
+  MGI_USB_NRF52_ERRATA_199 = 0;
+}
+
+// Data toggle of endpoint address ep back to DATA0
+static void mgi_usb_nrf52_dtoggle(unsigned ep) {
+  NRF_USBD->DTOGGLE = ep;  // Select the endpoint, then set its toggle
+  NRF_USBD->DTOGGLE = (USBD_DTOGGLE_VALUE_Data0 << USBD_DTOGGLE_VALUE_Pos) | ep;
+}
+
+// mg_usb_hw::in(): copy the packet to RAM, then into the endpoint
+static void mgi_usb_nrf52_in(enum mg_usb_ep ep, const void *buf, size_t len) {
+  if (len > 0) memcpy(s_mgi_usb_nrf52_pkt, buf, len);
+  NRF_USBD->EPIN[ep].PTR = (uint32_t) (uintptr_t) s_mgi_usb_nrf52_pkt;
+  NRF_USBD->EPIN[ep].MAXCNT = (uint32_t) len;
+  mgi_usb_nrf52_dma(&NRF_USBD->TASKS_STARTEPIN[ep],
+                    &NRF_USBD->EVENTS_ENDEPIN[ep]);
+}
+
+// Move the packet on OUT endpoint ep to RAM, which also lets the endpoint
+// accept the next one. Returns its length
+static size_t mgi_usb_nrf52_out(unsigned ep) {
+  size_t n = NRF_USBD->SIZE.EPOUT[ep];
+  if (n == 0) {
+    NRF_USBD->SIZE.EPOUT[ep] = 0;  // Nothing to move: accept the next
+  } else {
+    NRF_USBD->EPOUT[ep].PTR = (uint32_t) (uintptr_t) s_mgi_usb_nrf52_pkt;
+    NRF_USBD->EPOUT[ep].MAXCNT = (uint32_t) n;
+    mgi_usb_nrf52_dma(&NRF_USBD->TASKS_STARTEPOUT[ep],
+                      &NRF_USBD->EVENTS_ENDEPOUT[ep]);
+  }
+  return n;
+}
+
+#if MG_ENABLE_USB_ETHERNET
+// Ethernet data endpoints back to DATA0, OUT ready to receive
+static void mgi_usb_nrf52_data_reset(void) {
+  mgi_usb_nrf52_dtoggle(0x02), mgi_usb_nrf52_dtoggle(0x82);
+  NRF_USBD->SIZE.EPOUT[2] = 0;
+}
+#endif
+
+// Endpoints 1-4 on and idle if configured, else off
+static void mgi_usb_nrf52_endpoints(bool on) {
+  NRF_USBD->EPINEN = 1, NRF_USBD->EPOUTEN = 1;
+  if (!on) return;
+#if MG_ENABLE_USB_ETHERNET
+  NRF_USBD->EPINEN |= MG_BIT(1) | MG_BIT(2), NRF_USBD->EPOUTEN |= MG_BIT(2);
+  mgi_usb_nrf52_dtoggle(0x81);
+  mgi_usb_nrf52_data_reset();
+#endif
+#if MG_ENABLE_USB_SERIAL
+  NRF_USBD->EPINEN |= MG_BIT(3) | MG_BIT(4), NRF_USBD->EPOUTEN |= MG_BIT(4);
+  mgi_usb_nrf52_dtoggle(0x83), mgi_usb_nrf52_dtoggle(0x04);
+  mgi_usb_nrf52_dtoggle(0x84);
+  NRF_USBD->SIZE.EPOUT[4] = 0;
+#endif
+}
+
+// A complete control request: usb.c answers it, then the controller follows
+static void mgi_usb_nrf52_request(MGI_USB_NRF52_FN) {
+  uint8_t *r = s_mgi_usb_nrf52_req;
+  size_t out = (r[0] & 0x80) ? 0 : MG_LOAD_LE16(r + 6);  // OUT data stage
+  int res = fn(MG_USB_EV_SETUP, MG_USB_EP_CTL, r, 8 + out);
+  if (res < 0) {
+    NRF_USBD->TASKS_EP0STALL = 1;
+    return;
+  }
+  switch ((r[0] << 8) | r[1]) {
+    case 0x0009:  // SET_CONFIGURATION
+      mgi_usb_nrf52_endpoints(r[2] == 1);
+      break;
+#if MG_ENABLE_USB_ETHERNET
+    case 0x010b:  // SET_INTERFACE
+      if (r[4] == MG_USB_IF_ETH_DATA) mgi_usb_nrf52_data_reset();
+      break;
+#endif
+    case 0x0201:  // CLEAR_FEATURE(ENDPOINT_HALT)
+      mgi_usb_nrf52_dtoggle(r[4]);
+      NRF_USBD->EPSTALL =
+          (USBD_EPSTALL_STALL_UnStall << USBD_EPSTALL_STALL_Pos) | r[4];
+      if (!(r[4] & 0x80)) NRF_USBD->SIZE.EPOUT[r[4] & 15] = 0;
+      break;
+  }
+  if (res == 0) NRF_USBD->TASKS_EP0STATUS = 1;  // No IN data stage
+}
+
+// A SETUP packet: run it, or first receive its OUT data stage
+static void mgi_usb_nrf52_setup(MGI_USB_NRF52_FN) {
+  const volatile uint32_t *regs = &NRF_USBD->BMREQUESTTYPE;
+  uint8_t *r = s_mgi_usb_nrf52_req;
+  unsigned i, wlen;
+  for (i = 0; i < 8; i++) r[i] = (uint8_t) regs[i];
+  wlen = MG_LOAD_LE16(r + 6);
+  if (r[0] == 0 && r[1] == 5) return;  // SET_ADDRESS: the controller's
+  if ((r[0] & 0x80) || wlen == 0) {
+    mgi_usb_nrf52_request(fn);
+  } else if (wlen > sizeof(s_mgi_usb_nrf52_req) - 8) {
+    NRF_USBD->TASKS_EP0STALL = 1;
+  } else {
+    NRF_USBD->TASKS_EP0RCVOUT = 1;  // Accept the OUT data stage
+  }
+}
+
+// A control data stage packet: an IN one acknowledged, or an OUT one arrived
+static void mgi_usb_nrf52_ep0_data(MGI_USB_NRF52_FN) {
+  uint8_t *r = s_mgi_usb_nrf52_req;
+  size_t n = NRF_USBD->SIZE.EPOUT[0];
+  if (r[0] & 0x80) {
+    if (!fn(MG_USB_EV_IN, MG_USB_EP_CTL, NULL, 0)) {
+      NRF_USBD->TASKS_EP0STATUS = 1;
+    }
+  } else if (n != MG_LOAD_LE16(r + 6)) {
+    NRF_USBD->TASKS_EP0STALL = 1;
+  } else {
+    mgi_usb_nrf52_out(0);
+    memcpy(r + 8, s_mgi_usb_nrf52_pkt, n);
+    mgi_usb_nrf52_request(fn);
+  }
+}
+
+// Follow USB power: enable the controller when VBUS appears, attach to the
+// bus once both are ready, and detach when VBUS goes. True while attached
+static bool mgi_usb_nrf52_attach(MGI_USB_NRF52_FN) {
+  uint32_t power = NRF_POWER->USBREGSTATUS;
+  if (!(power & POWER_USBREGSTATUS_VBUSDETECT_Msk)) {
+    if (NRF_USBD->ENABLE) {
+      NRF_USBD->USBPULLUP = 0, NRF_USBD->ENABLE = 0;
+      fn(MG_USB_EV_RESET, MG_USB_EP_CTL, NULL, 0);
+    }
+    return false;
+  }
+  if (!NRF_USBD->ENABLE) {
+    mgi_usb_nrf52_errata(0x4006ed14, 3);     // Errata 187
+    mgi_usb_nrf52_errata(0x4006ec14, 0xc0);  // Errata 171
+    NRF_USBD->EVENTCAUSE = USBD_EVENTCAUSE_READY_Msk;
+    NRF_USBD->ENABLE = 1;
+  }
+  if (NRF_USBD->USBPULLUP) return true;
+  if (!(NRF_USBD->EVENTCAUSE & USBD_EVENTCAUSE_READY_Msk) ||
+      !(power & POWER_USBREGSTATUS_OUTPUTRDY_Msk))
+    return false;
+  NRF_USBD->EVENTCAUSE = USBD_EVENTCAUSE_READY_Msk;
+  mgi_usb_nrf52_errata(0x4006ec14, 0);
+  mgi_usb_nrf52_errata(0x4006ed14, 0);
+  NRF_USBD->USBPULLUP = 1;
+  return true;
+}
+
+// mg_usb_hw::poll()
+static void mgi_usb_nrf52_poll(MGI_USB_NRF52_FN) {
+  if (!mgi_usb_nrf52_attach(fn)) return;
+  if (NRF_USBD->EVENTS_USBRESET) {
+    NRF_USBD->EVENTS_USBRESET = 0;
+    NRF_USBD->EVENTS_EP0DATADONE = NRF_USBD->EVENTS_EPDATA = 0;
+    NRF_USBD->EPDATASTATUS = NRF_USBD->EPDATASTATUS;
+    fn(MG_USB_EV_RESET, MG_USB_EP_CTL, NULL, 0);
+    mgi_usb_nrf52_endpoints(false);
+    return;
+  }
+  if (NRF_USBD->EVENTS_EP0DATADONE) {  // Before a new SETUP replaces req
+    NRF_USBD->EVENTS_EP0DATADONE = 0;
+    mgi_usb_nrf52_ep0_data(fn);
+  }
+  if (NRF_USBD->EVENTS_EP0SETUP) {
+    NRF_USBD->EVENTS_EP0SETUP = 0;
+    mgi_usb_nrf52_setup(fn);
+  }
+  if (NRF_USBD->EVENTS_EPDATA) {  // Bit n: IN n acknowledged, 16+n: OUT n
+    uint32_t done = NRF_USBD->EPDATASTATUS;
+    unsigned i;
+    NRF_USBD->EVENTS_EPDATA = 0;
+    NRF_USBD->EPDATASTATUS = done;
+    for (i = 1; i < 5; i++) {
+      if (done & MG_BIT(i)) fn(MG_USB_EV_IN, (enum mg_usb_ep) i, NULL, 0);
+    }
+#if MG_ENABLE_USB_ETHERNET
+    if (done & MG_BIT(16 + MG_USB_EP_ETH_DATA)) {
+      size_t n = mgi_usb_nrf52_out(MG_USB_EP_ETH_DATA);
+      fn(MG_USB_EV_OUT, MG_USB_EP_ETH_DATA, s_mgi_usb_nrf52_pkt, n);
+    }
+#endif
+#if MG_ENABLE_USB_SERIAL
+    if (done & MG_BIT(16 + MG_USB_EP_SER_DATA)) {
+      NRF_USBD->SIZE.EPOUT[MG_USB_EP_SER_DATA] = 0;  // Serial input: dropped
+    }
+#endif
+  }
+}
+
+// mg_usb_hw::init(): the serial number, and the crystal that USB needs. The
+// controller itself starts in poll, once USB power is there
+static void mgi_usb_nrf52_start(char serial[17]) {
+  uint32_t id[2], xtal = CLOCK_HFCLKSTAT_SRC_Msk | CLOCK_HFCLKSTAT_STATE_Msk;
+  id[0] = NRF_FICR->DEVICEID[0], id[1] = NRF_FICR->DEVICEID[1];
+  mg_snprintf(serial, 17, "%M", mg_print_hex, (int) sizeof(id), (uint8_t *) id);
+  if ((NRF_CLOCK->HFCLKSTAT & xtal) != xtal) {
+    NRF_CLOCK->TASKS_HFCLKSTART = 1;
+    while ((NRF_CLOCK->HFCLKSTAT & xtal) != xtal) (void) 0;
+  }
+}
+
+const struct mg_usb_hw mg_usb_hw_nrf52 = {
+    mgi_usb_nrf52_start, mgi_usb_nrf52_poll, mgi_usb_nrf52_in};
+
+#if MG_ENABLE_USB_ETHERNET
+static bool mgi_usb_nrf52_init(struct mg_tcpip_if *ifp) {
+  return mg_usb_init(ifp, &mg_usb_hw_nrf52);
+}
+
+struct mg_tcpip_driver mg_tcpip_driver_usb_nrf52 = {
+    mgi_usb_nrf52_init, mg_usb_tx, NULL, mg_usb_poll};
+#endif
+
+#endif
+
+#ifdef MG_ENABLE_LINES
+#line 1 "src/drivers/usb_rp.c"
+#endif
+
+
+
+
+
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) && MG_ENABLE_DRIVER_USB_RP && \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+
+// RP2040 / RP2350 USB device controller: single core, polled, full speed,
+// 64-byte single-buffered endpoints in USB DPRAM
+
+// usb.c's event handler, see mg_usb_hw::poll()
+#define MGI_USB_RP_FN int (*fn)(enum mg_usb_ev, enum mg_usb_ep, void *, size_t)
+
+struct mgi_usb_rp_ep {
+  uint8_t *buf;    // Endpoint buffer in USB DPRAM
+  io_rw_32 *ctrl;  // Buffer control register
+  uint8_t pid;     // Next DATA PID, 0 or 1
+};
+
+static struct mgi_usb_rp_ep s_mgi_usb_rp_ep[5][2];  // Endpoint, OUT=0 IN=1
+static uint8_t s_mgi_usb_rp_req[16];  // SETUP packet, then its OUT data
+static bool s_mgi_usb_rp_req_out;     // Waiting for that OUT data stage
+static uint8_t s_mgi_usb_rp_address;  // Address to set after the status stage
+
+// Per-byte memcpy variant to avoid alignment issues
+static void mgi_bcopy(void *dst, const void *src, size_t n) {
+  volatile uint8_t *d = (volatile uint8_t *) dst;
+  const volatile uint8_t *s = (const volatile uint8_t *) src;
+  while (n--) *d++ = *s++;
+}
+
+// Hand one packet buffer to the controller. OUT: accept up to len bytes
+static void mgi_usb_rp_packet(unsigned ep, bool in, const void *data,
+                              unsigned len) {
+  struct mgi_usb_rp_ep *e = &s_mgi_usb_rp_ep[ep][in];
+  uint32_t v = len | (e->pid ? USB_BUF_CTRL_DATA1_PID : 0) |
+               (in ? USB_BUF_CTRL_FULL : 0);
+  if (in && len) mgi_bcopy(e->buf, data, len);
+  e->pid ^= 1;
+  *e->ctrl = v;
+  // RP2040 datasheet: allow at least 12 cycles between writing buffer
+  // metadata and handing ownership to the controller through AVAIL
+  busy_wait_at_least_cycles(12);
+  *e->ctrl = v | USB_BUF_CTRL_AVAIL;
+}
+
+// mg_usb_hw::in()
+static void mgi_usb_rp_in(enum mg_usb_ep ep, const void *buf, size_t len) {
+  mgi_usb_rp_packet(ep, true, buf, (unsigned) len);
+}
+
+// Set up endpoint ep, direction in, idle. Endpoints 1 and 3 are interrupt,
+// 2 and 4 bulk, each with a 64-byte DPRAM buffer of its own
+static void mgi_usb_rp_ep_init(unsigned ep, bool in) {
+  struct mgi_usb_rp_ep *e = &s_mgi_usb_rp_ep[ep][in];
+  e->ctrl =
+      in ? &usb_dpram->ep_buf_ctrl[ep].in : &usb_dpram->ep_buf_ctrl[ep].out;
+  e->buf = ep ? &usb_dpram->epx_data[(ep * 2 + in) * 64] : usb_dpram->ep0_buf_a;
+  e->pid = 0;
+  *e->ctrl = 0;
+  if (ep) {
+    io_rw_32 *ctrl =
+        in ? &usb_dpram->ep_ctrl[ep - 1].in : &usb_dpram->ep_ctrl[ep - 1].out;
+    *ctrl = EP_CTRL_ENABLE_BITS | EP_CTRL_INTERRUPT_PER_BUFFER |
+            ((ep & 1 ? 3U : 2U) << EP_CTRL_BUFFER_TYPE_LSB) |
+            (uint32_t) ((uintptr_t) e->buf - (uintptr_t) usb_dpram);
+  }
+}
+
+#if MG_ENABLE_USB_ETHERNET
+// Ethernet data endpoints idle, OUT armed to receive if Ethernet is open
+static void mgi_usb_rp_data_reset(bool open) {
+  mgi_usb_rp_ep_init(2, false), mgi_usb_rp_ep_init(2, true);
+  if (open) mgi_usb_rp_packet(2, false, NULL, 64);
+}
+#endif
+
+// Endpoints 1-4 idle. If configured, the serial port armed to receive
+static void mgi_usb_rp_endpoints(bool on) {
+#if MG_ENABLE_USB_ETHERNET
+  mgi_usb_rp_ep_init(1, true);
+  mgi_usb_rp_data_reset(false);
+#endif
+#if MG_ENABLE_USB_SERIAL
+  mgi_usb_rp_ep_init(3, true);
+  mgi_usb_rp_ep_init(4, false), mgi_usb_rp_ep_init(4, true);
+  if (on) mgi_usb_rp_packet(4, false, NULL, 64);
+#endif
+  (void) on;
+}
+
+// Stall endpoint 0 until the next SETUP
+static void mgi_usb_rp_stall(void) {
+  usb_hw->ep_stall_arm =
+      USB_EP_STALL_ARM_EP0_IN_BITS | USB_EP_STALL_ARM_EP0_OUT_BITS;
+  *s_mgi_usb_rp_ep[0][1].ctrl = USB_BUF_CTRL_STALL;
+  *s_mgi_usb_rp_ep[0][0].ctrl = USB_BUF_CTRL_STALL;
+}
+
+// A complete control request: usb.c answers it, then the controller follows
+static void mgi_usb_rp_request(MGI_USB_RP_FN) {
+  uint8_t *r = s_mgi_usb_rp_req;
+  size_t out = (r[0] & 0x80) ? 0 : MG_LOAD_LE16(r + 6);  // OUT data stage
+  int res = fn(MG_USB_EV_SETUP, MG_USB_EP_CTL, r, 8 + out);
+  if (res < 0) {
+    mgi_usb_rp_stall();
+    return;
+  }
+  switch ((r[0] << 8) | r[1]) {
+    case 0x0005:  // SET_ADDRESS, set after the status stage
+      s_mgi_usb_rp_address = r[2];
+      break;
+    case 0x0009:  // SET_CONFIGURATION
+      mgi_usb_rp_endpoints(r[2] == 1);
+      break;
+#if MG_ENABLE_USB_ETHERNET
+    case 0x010b:  // SET_INTERFACE
+      if (r[4] == MG_USB_IF_ETH_DATA) mgi_usb_rp_data_reset(r[2] == 1);
+      break;
+#endif
+    case 0x0201: {  // CLEAR_FEATURE(ENDPOINT_HALT)
+      struct mgi_usb_rp_ep *e = &s_mgi_usb_rp_ep[r[4] & 15][r[4] >> 7];
+      *e->ctrl &= ~USB_BUF_CTRL_STALL, e->pid = 0;
+      break;
+    }
+  }
+  if (res == 0) mgi_usb_rp_packet(0, true, NULL, 0);  // Status stage, DATA1
+}
+
+// A SETUP packet: run it, or first receive its OUT data stage
+static void mgi_usb_rp_setup(MGI_USB_RP_FN) {
+  uint8_t *r = s_mgi_usb_rp_req;
+  unsigned wlen;
+  mgi_bcopy(r, (const void *) usb_dpram->setup_packet, 8);
+  wlen = MG_LOAD_LE16(r + 6);
+  // A SETUP cancels the preceding control transfer. Both its data and
+  // status stages start with DATA1
+  mgi_usb_rp_ep_init(0, false), mgi_usb_rp_ep_init(0, true);
+  s_mgi_usb_rp_ep[0][0].pid = s_mgi_usb_rp_ep[0][1].pid = 1;
+  s_mgi_usb_rp_address = 0, s_mgi_usb_rp_req_out = false;
+  if ((r[0] & 0x80) || wlen == 0) {
+    mgi_usb_rp_request(fn);
+  } else if (wlen > sizeof(s_mgi_usb_rp_req) - 8) {
+    mgi_usb_rp_stall();
+  } else {
+    s_mgi_usb_rp_req_out = true;
+    mgi_usb_rp_packet(0, false, NULL, 64);
+  }
+}
+
+// A buffer the controller has finished with
+static void mgi_usb_rp_complete(unsigned ep, bool in, MGI_USB_RP_FN) {
+  struct mgi_usb_rp_ep *e = &s_mgi_usb_rp_ep[ep][in];
+  uint8_t *r = s_mgi_usb_rp_req;
+  unsigned n = *e->ctrl & USB_BUF_CTRL_LEN_MASK;
+  if (in && fn(MG_USB_EV_IN, (enum mg_usb_ep) ep, NULL, 0)) return;
+  if (ep == 0 && in) {  // Control IN data or status stage sent
+    if (s_mgi_usb_rp_address) {
+      usb_hw->dev_addr_ctrl = s_mgi_usb_rp_address, s_mgi_usb_rp_address = 0;
+    } else if ((r[0] & 0x80) && MG_LOAD_LE16(r + 6)) {
+      mgi_usb_rp_packet(0, false, NULL, 64);  // Host's OUT status stage
+    }
+  } else if (ep == 0 && !in && s_mgi_usb_rp_req_out) {  // OUT data stage
+    s_mgi_usb_rp_req_out = false;
+    if (n != MG_LOAD_LE16(r + 6)) {
+      mgi_usb_rp_stall();
+    } else {
+      mgi_bcopy(r + 8, e->buf, n);
+      mgi_usb_rp_request(fn);
+    }
+#if MG_ENABLE_USB_ETHERNET
+  } else if (ep == MG_USB_EP_ETH_DATA && !in) {
+    uint8_t pkt[64];  // usb.c copies it with memcpy(): give it RAM, not DPRAM
+    mgi_bcopy(pkt, e->buf, n);
+    fn(MG_USB_EV_OUT, MG_USB_EP_ETH_DATA, pkt, n);
+    mgi_usb_rp_packet(ep, false, NULL, 64);
+#endif
+#if MG_ENABLE_USB_SERIAL
+  } else if (ep == MG_USB_EP_SER_DATA && !in) {
+    mgi_usb_rp_packet(ep, false, NULL, 64);  // Serial input: dropped
+#endif
+  }
+}
+
+// mg_usb_hw::poll()
+static void mgi_usb_rp_poll(MGI_USB_RP_FN) {
+  uint32_t status = usb_hw->intr, done;
+  unsigned i;
+  if (status & USB_INTR_BUS_RESET_BITS) {
+    usb_hw->sie_status = USB_SIE_STATUS_BUS_RESET_BITS;
+    usb_hw->dev_addr_ctrl = 0;
+    usb_hw->buf_status = 0xffffffff;
+    fn(MG_USB_EV_RESET, MG_USB_EP_CTL, NULL, 0);
+    mgi_usb_rp_ep_init(0, false), mgi_usb_rp_ep_init(0, true);
+    mgi_usb_rp_endpoints(false);
+    return;
+  }
+  if (status & USB_INTR_SETUP_REQ_BITS) {
+    // Discard stale EP0 completions from an interrupted control transfer
+    usb_hw->buf_status = 3;
+    usb_hw->sie_status = USB_SIE_STATUS_SETUP_REC_BITS;
+    mgi_usb_rp_setup(fn);
+  }
+  done = usb_hw->buf_status;
+  for (i = 0; i < 10; i++) {  // Bits: EP0 IN, EP0 OUT, EP1 IN, ...
+    if (!(done & (1U << i))) continue;
+    usb_hw->buf_status = 1U << i;
+    if (s_mgi_usb_rp_ep[i / 2][!(i & 1)].ctrl) {
+      mgi_usb_rp_complete(i / 2, !(i & 1), fn);
+    }
+  }
+}
+
+// mg_usb_hw::init(): the serial number, then the controller, attached
+static void mgi_usb_rp_start(char serial[17]) {
+  pico_get_unique_board_id_string(serial, 17);
+  reset_block(RESETS_RESET_USBCTRL_BITS);
+  unreset_block_wait(RESETS_RESET_USBCTRL_BITS);
+  memset(usb_dpram, 0, sizeof(*usb_dpram));
+  usb_hw->muxing = USB_USB_MUXING_TO_PHY_BITS | USB_USB_MUXING_SOFTCON_BITS;
+  usb_hw->pwr =
+      USB_USB_PWR_VBUS_DETECT_BITS | USB_USB_PWR_VBUS_DETECT_OVERRIDE_EN_BITS;
+  usb_hw->main_ctrl = USB_MAIN_CTRL_CONTROLLER_EN_BITS;
+  usb_hw->sie_ctrl = USB_SIE_CTRL_EP0_INT_1BUF_BITS;
+  usb_hw->inte = 0;  // Poll raw status instead of an interrupt handler
+  mgi_usb_rp_ep_init(0, false), mgi_usb_rp_ep_init(0, true);
+  mgi_usb_rp_endpoints(false);
+  hw_set_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_PULLUP_EN_BITS);
+}
+
+const struct mg_usb_hw mg_usb_hw_rp = {mgi_usb_rp_start, mgi_usb_rp_poll,
+                                       mgi_usb_rp_in};
+
+#if MG_ENABLE_USB_ETHERNET
+static bool mgi_usb_rp_init(struct mg_tcpip_if *ifp) {
+  return mg_usb_init(ifp, &mg_usb_hw_rp);
+}
+
+struct mg_tcpip_driver mg_tcpip_driver_usb_rp = {mgi_usb_rp_init, mg_usb_tx,
+                                                 NULL, mg_usb_poll};
+#endif
+
+#endif
+
+#ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/w5100.c"
 #endif
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_W5100) && MG_ENABLE_DRIVER_W5100
 
-static void w5100_txn(struct mg_tcpip_spi *s, uint16_t addr, bool wr, void *buf,
+static void w5100_txn(struct mg_spi *s, uint16_t addr, bool wr, void *buf,
                       size_t len) {
   uint8_t control = wr ? 0xF0 : 0x0F;
   uint8_t cmd[] = {control, (uint8_t) (addr >> 8), (uint8_t) (addr & 255)};
@@ -37443,16 +40338,16 @@ static void w5100_txn(struct mg_tcpip_spi *s, uint16_t addr, bool wr, void *buf,
 }
 
 // clang-format off
-static  void w5100_wn(struct mg_tcpip_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, true, buf, len); }
-static  void w5100_w1(struct mg_tcpip_spi *s, uint16_t addr, uint8_t val) { w5100_wn(s, addr, &val, 1); }
-static  void w5100_w2(struct mg_tcpip_spi *s, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5100_wn(s, addr, buf, sizeof(buf)); }
-static  void w5100_rn(struct mg_tcpip_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, false, buf, len); }
-static  uint8_t w5100_r1(struct mg_tcpip_spi *s, uint16_t addr) { uint8_t r = 0; w5100_rn(s, addr, &r, 1); return r; }
-static  uint16_t w5100_r2(struct mg_tcpip_spi *s, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5100_rn(s, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
+static  void w5100_wn(struct mg_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, true, buf, len); }
+static  void w5100_w1(struct mg_spi *s, uint16_t addr, uint8_t val) { w5100_wn(s, addr, &val, 1); }
+static  void w5100_w2(struct mg_spi *s, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5100_wn(s, addr, buf, sizeof(buf)); }
+static  void w5100_rn(struct mg_spi *s, uint16_t addr, void *buf, size_t len) { w5100_txn(s, addr, false, buf, len); }
+static  uint8_t w5100_r1(struct mg_spi *s, uint16_t addr) { uint8_t r = 0; w5100_rn(s, addr, &r, 1); return r; }
+static  uint16_t w5100_r2(struct mg_spi *s, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5100_rn(s, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
 // clang-format on
 
 static size_t w5100_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t r = 0, n = 0, len = (uint16_t) buflen, n2;  // Read recv len
   while ((n2 = w5100_r2(s, 0x426)) > n) n = n2;        // Until it is stable
   if (n > 0) {
@@ -37478,7 +40373,7 @@ static size_t w5100_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
 
 static size_t w5100_tx(const void *buf, size_t buflen,
                        struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t i, n = 0, ptr = 0, len = (uint16_t) buflen;
   while (n < len) n = w5100_r2(s, 0x420);  // Wait for space
   ptr = w5100_r2(s, 0x424);                // Get write pointer
@@ -37506,7 +40401,7 @@ static size_t w5100_tx(const void *buf, size_t buflen,
 }
 
 static bool w5100_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   s->end(s->spi);
   w5100_w1(s, 0, 0x80);               // Reset chip: CR -> 0x80
   w5100_w1(s, 0x72, 0x53);            // CR PHYLCKR -> unlock PHY
@@ -37522,7 +40417,7 @@ static bool w5100_init(struct mg_tcpip_if *ifp) {
 }
 
 static bool w5100_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_spi *spi = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *spi = (struct mg_spi *) ifp->driver_data;
   return s1 ? w5100_r1(spi, 0x3c /* PHYSR */) & 1
             : false;  // Bit 0 of PHYSR is LNK (0 - down, 1 - up)
 }
@@ -37540,7 +40435,7 @@ struct mg_tcpip_driver mg_tcpip_driver_w5100 = {w5100_init, w5100_tx, w5100_rx,
 
 enum { W5500_CR = 0, W5500_S0 = 1, W5500_TX0 = 2, W5500_RX0 = 3 };
 
-static void w5500_txn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr,
+static void w5500_txn(struct mg_spi *s, uint8_t block, uint16_t addr,
                       bool wr, void *buf, size_t len) {
   uint8_t cmd[] = {(uint8_t) (addr >> 8), (uint8_t) (addr & 255),
                    (uint8_t) ((block << 3) | (wr ? 4 : 0))};
@@ -37552,16 +40447,16 @@ static void w5500_txn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr,
 }
 
 // clang-format off
-static  void w5500_wn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, true, buf, len); }
-static  void w5500_w1(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, uint8_t val) { w5500_wn(s, block, addr, &val, 1); }
-static  void w5500_w2(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5500_wn(s, block, addr, buf, sizeof(buf)); }
-static  void w5500_rn(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, false, buf, len); }
-static  uint8_t w5500_r1(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr) { uint8_t r = 0; w5500_rn(s, block, addr, &r, 1); return r; }
-static  uint16_t w5500_r2(struct mg_tcpip_spi *s, uint8_t block, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5500_rn(s, block, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
+static  void w5500_wn(struct mg_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, true, buf, len); }
+static  void w5500_w1(struct mg_spi *s, uint8_t block, uint16_t addr, uint8_t val) { w5500_wn(s, block, addr, &val, 1); }
+static  void w5500_w2(struct mg_spi *s, uint8_t block, uint16_t addr, uint16_t val) { uint8_t buf[2] = {(uint8_t) (val >> 8), (uint8_t) (val & 255)}; w5500_wn(s, block, addr, buf, sizeof(buf)); }
+static  void w5500_rn(struct mg_spi *s, uint8_t block, uint16_t addr, void *buf, size_t len) { w5500_txn(s, block, addr, false, buf, len); }
+static  uint8_t w5500_r1(struct mg_spi *s, uint8_t block, uint16_t addr) { uint8_t r = 0; w5500_rn(s, block, addr, &r, 1); return r; }
+static  uint16_t w5500_r2(struct mg_spi *s, uint8_t block, uint16_t addr) { uint8_t buf[2] = {0, 0}; w5500_rn(s, block, addr, buf, sizeof(buf)); return (uint16_t) ((buf[0] << 8) | buf[1]); }
 // clang-format on
 
 static size_t w5500_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t r = 0, n = 0, len = (uint16_t) buflen, n2;     // Read recv len
   while ((n2 = w5500_r2(s, W5500_S0, 0x26)) > n) n = n2;  // Until it is stable
   // printf("RSR: %d\n", (int) n);
@@ -37581,7 +40476,7 @@ static size_t w5500_rx(void *buf, size_t buflen, struct mg_tcpip_if *ifp) {
 
 static size_t w5500_tx(const void *buf, size_t buflen,
                        struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   uint16_t i, ptr, n = 0, len = (uint16_t) buflen;
   while (n < len) n = w5500_r2(s, W5500_S0, 0x20);      // Wait for space
   ptr = w5500_r2(s, W5500_S0, 0x24);                    // Get write pointer
@@ -37600,7 +40495,7 @@ static size_t w5500_tx(const void *buf, size_t buflen,
 }
 
 static bool w5500_init(struct mg_tcpip_if *ifp) {
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *s = (struct mg_spi *) ifp->driver_data;
   s->end(s->spi);
   w5500_w1(s, W5500_CR, 0, 0x80);     // Reset chip: CR -> 0x80
   w5500_w1(s, W5500_CR, 0x2e, 0);     // CR PHYCFGR -> reset
@@ -37614,7 +40509,7 @@ static bool w5500_init(struct mg_tcpip_if *ifp) {
 }
 
 static bool w5500_poll(struct mg_tcpip_if *ifp, bool s1) {
-  struct mg_tcpip_spi *spi = (struct mg_tcpip_spi *) ifp->driver_data;
+  struct mg_spi *spi = (struct mg_spi *) ifp->driver_data;
   return s1 ? w5500_r1(spi, W5500_CR, 0x2e /* PHYCFGR */) & 1
             : false;  // Bit 0 of PHYCFGR is LNK (0 - down, 1 - up)
 }
@@ -37626,6 +40521,9 @@ struct mg_tcpip_driver mg_tcpip_driver_w5500 = {w5500_init, w5500_tx, w5500_rx,
 #ifdef MG_ENABLE_LINES
 #line 1 "src/drivers/xmc.c"
 #endif
+
+
+
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_XMC) && MG_ENABLE_DRIVER_XMC
@@ -37714,6 +40612,7 @@ static bool mg_tcpip_driver_xmc_init(struct mg_tcpip_if *ifp) {
   // init phy
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // configure MAC: DO, DM, FES, TC
   ETH0->MAC_CONFIGURATION = MG_BIT(13) | MG_BIT(11) | MG_BIT(14) | MG_BIT(24);
@@ -37870,6 +40769,9 @@ struct mg_tcpip_driver mg_tcpip_driver_xmc = {mg_tcpip_driver_xmc_init,
 #endif
 
 
+
+
+
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_XMC7) && MG_ENABLE_DRIVER_XMC7
 
 struct ETH_Type {
@@ -38016,7 +40918,8 @@ static bool mg_tcpip_driver_xmc7_init(struct mg_tcpip_if *ifp) {
 
   // init phy
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
-  mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_phy_init(&phy, d->phy_addr, MG_PHY_RGMII);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   (void) d;
   return true;

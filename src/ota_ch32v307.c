@@ -1,6 +1,7 @@
 #include "flash.h"
 #include "log.h"
 #include "ota.h"
+#include "util.h"
 
 #if MG_OTA == MG_OTA_CH32V307
 // RM: https://www.wch-ic.com/downloads/CH32FV2x_V3xRM_PDF.html
@@ -13,8 +14,10 @@ static struct mg_flash s_mg_flash_ch32v307 = {
     480 * 1024,           // Size, first 320k is 0-wait
     4 * 1024,             // Sector size, 4k
     4,                    // Align, 32 bit
+    mg_flash_read_xip,
     mg_ch32v307_write,
     mg_ch32v307_swap,
+    NULL,  // No init
 };
 
 #define FLASH_BASE 0x40022000

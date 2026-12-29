@@ -3,11 +3,16 @@
 // See https://mongoose.ws/docs/getting-started/build-environment/
 #define MG_ARCH MG_ARCH_ARMGCC
 #define MG_TLS MG_TLS_BUILTIN
+#define MG_OTA MG_OTA_MCXE247
 
 #define MG_ENABLE_TCPIP 1
 #define MG_ENABLE_DRIVER_MCXE 1
 #define MG_ENABLE_CUSTOM_MILLIS 1
 #define MG_ENABLE_CUSTOM_RANDOM 1
+
+#define MG_ENABLE_LFS 1
+#define MG_LFS_SIZE (128 * 1024)  // Multiple of the 4 KiB flash sector size
+#define MG_LFS_BUF_SIZE 128      // Multiple of the 8-byte flash phrase
 
  #define MG_DRIVER_MDC_CR 15   // RMII MDC clock divider, from 0 to 7
  #define MG_TCPIP_PHY_ADDR 0  // PHY address

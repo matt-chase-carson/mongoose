@@ -817,6 +817,12 @@ static void test_mqtt_parse(void) {
   struct mg_mqtt_prop prop;
   // MQTT5 PUBLISH with Subscription Identifier = 5
   const uint8_t sub_id_pkt[] = {0x30, 0x06, 0x00, 0x01, 'x', 0x02, 0x0B, 0x05};
+  // MQTT5 PUBLISH with no properties and no payload
+  const uint8_t pub_empty[] = {0x30, 0x04, 0x00, 0x01, 'x', 0x00};
+  // MQTT5 PUBLISH with no properties and a one-byte payload
+  const uint8_t pub_byte[] = {0x30, 0x05, 0x00, 0x01, 'x', 0x00, 'y'};
+  // MQTT5 PUBLISH without its mandatory Property Length
+  const uint8_t pub_no_props[] = {0x30, 0x03, 0x00, 0x01, 'x'};
   // MQTT5 CONNACK with Server Keep Alive = 60
   const uint8_t connack_pkt[] = {0x20, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x3C};
 
@@ -824,6 +830,13 @@ static void test_mqtt_parse(void) {
   memset(&prop, 0, sizeof(struct mg_mqtt_prop));
   ASSERT(mg_mqtt_parse(sub_id_pkt, sizeof(sub_id_pkt), 5, &mm) == MQTT_OK);
   mg_mqtt_next_prop(&mm, &prop, 0);
+
+  ASSERT(mg_mqtt_parse(pub_empty, sizeof(pub_empty), 5, &mm) == MQTT_OK);
+  ASSERT(mm.props_size == 0 && mm.data.len == 0);
+  ASSERT(mg_mqtt_parse(pub_byte, sizeof(pub_byte), 5, &mm) == MQTT_OK);
+  ASSERT(mm.props_size == 0 && mm.data.len == 1 && mm.data.buf[0] == 'y');
+  ASSERT(mg_mqtt_parse(pub_no_props, sizeof(pub_no_props), 5, &mm) ==
+         MQTT_MALFORMED);
 
   ASSERT(mg_mqtt_parse(connack_pkt, sizeof(connack_pkt), 5, &mm) == MQTT_OK);
   ASSERT(mm.ack == 0);
@@ -862,12 +875,17 @@ static void eh1(struct mg_connection *c, int ev, void *ev_data) {
              (int) hm->uri.len, hm->uri.buf, (int) hm->message.len));
     if (mg_match(hm->uri, mg_str("/foo/*"), NULL)) {
       mg_http_reply(c, 200, "", "uri: %.*s", hm->uri.len - 5, hm->uri.buf + 5);
-    } else if (mg_match(hm->uri, mg_str("/ws"), NULL)) {
+    } else if (mg_match(hm->uri, mg_str("/ws"), NULL) ||
+               mg_match(hm->uri, mg_str("/ws-close"), NULL) ||
+               mg_match(hm->uri, mg_str("/ws-mask"), NULL) ||
+               mg_match(hm->uri, mg_str("/ws-unknown"), NULL)) {
       mg_ws_upgrade(c, hm, NULL);
     } else if (mg_match(hm->uri, mg_str("/body"), NULL)) {
       mg_http_reply(c, 200, "", "%.*s", (int) hm->body.len, hm->body.buf);
     } else if (mg_match(hm->uri, mg_str("/bar"), NULL)) {
       mg_http_reply(c, 404, "", "not found");
+    } else if (mg_match(hm->uri, mg_str("/ws-reject"), NULL)) {
+      mg_http_reply(c, 403, "", "%c%c", 0x81, 0);
     } else if (mg_match(hm->uri, mg_str("/no_reason"), NULL)) {
       mg_printf(c, "%s", "HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nok");
     } else if (mg_match(hm->uri, mg_str("/badroot"), NULL)) {
@@ -911,8 +929,15 @@ static void eh1(struct mg_connection *c, int ev, void *ev_data) {
     }
   } else if (ev == MG_EV_WS_OPEN) {
     struct mg_http_message *hm = (struct mg_http_message *) ev_data;
-    ASSERT(mg_strcmp(hm->uri, mg_str("/ws")) == 0);
-    mg_ws_send(c, "opened", 6, WEBSOCKET_OP_BINARY);
+    if (mg_strcmp(hm->uri, mg_str("/ws")) == 0) {
+      mg_ws_send(c, "opened", 6, WEBSOCKET_OP_BINARY);
+    } else if (mg_strcmp(hm->uri, mg_str("/ws-mask")) == 0) {
+      mg_send(c, "\x81\x80\0\0\0\0", 6);
+    } else {
+      int op = mg_strcmp(hm->uri, mg_str("/ws-close")) == 0 ? WEBSOCKET_OP_CLOSE : 3;
+      mg_ws_send(c, "", 0, op);
+      mg_ws_send(c, "", 0, WEBSOCKET_OP_TEXT);
+    }
   } else if (ev == MG_EV_WS_MSG) {
     struct mg_ws_message *wm = (struct mg_ws_message *) ev_data;
     mg_ws_send(c, wm->data.buf, wm->data.len, WEBSOCKET_OP_BINARY);
@@ -1029,6 +1054,74 @@ static void wbad(struct mg_connection *c, int ev, void *ev_data) {
   (void) ev_data;
 }
 
+static void wframe(struct mg_connection *c, int ev, void *ev_data) {
+  int *flag = (int *) c->fn_data;
+  if (ev == MG_EV_WS_OPEN && *flag != 0x100) {
+    size_t ofs = c->send.len;
+    mg_ws_send(c, "", 0, WEBSOCKET_OP_TEXT);
+    if (*flag == 0x80) {
+      c->send.buf[ofs + 1] &= 0x7f;  // Remove mask bit
+    } else {
+      c->send.buf[ofs] |= (uint8_t) *flag;  // Set reserved bit
+    }
+  } else if (ev == MG_EV_CLOSE) {
+    *flag = 0;
+  }
+  (void) ev_data;
+}
+
+static void wreject(struct mg_connection *c, int ev, void *ev_data) {
+  int *p = (int *) c->fn_data;
+  if (ev == MG_EV_ERROR) {
+    int n = mg_http_get_request_len(c->recv.buf, c->recv.len);
+    ASSERT(n > 0 && c->recv.len >= (size_t) n + 2);
+    ASSERT(c->recv.buf[n] == 0x81 && c->recv.buf[n + 1] == 0);
+    *p |= 1;
+  }
+  if (ev == MG_EV_CLOSE) *p |= 2;
+  if (ev == MG_EV_WS_OPEN) *p |= 4;
+  if (ev == MG_EV_WS_MSG) *p |= 8;
+  if (ev == MG_EV_WS_CTL) *p |= 16;
+  (void) ev_data;
+}
+
+static void wstop(struct mg_connection *c, int ev, void *ev_data) {
+  int *p = (int *) c->fn_data;
+  if (ev == MG_EV_WS_CTL || ev == MG_EV_ERROR) {
+    int op = ev == MG_EV_WS_CTL ? WEBSOCKET_OP_CLOSE : 3;
+    ASSERT(c->recv.len >= 4);
+    ASSERT(c->recv.buf[0] == (uint8_t) (0x80 | op) && c->recv.buf[1] == 0);
+    ASSERT(c->recv.buf[2] == 0x81 && c->recv.buf[3] == 0);
+    if (ev == MG_EV_WS_CTL) {
+      ASSERT((((struct mg_ws_message *) ev_data)->flags & 15) == WEBSOCKET_OP_CLOSE);
+      *p |= 1;
+    } else {
+      ASSERT(strcmp((char *) ev_data, "unknown WS op 3") == 0);
+      c->is_closing = 0;
+      *p |= 2;
+    }
+  } else if (ev == MG_EV_WS_MSG) {
+    *p |= 4;
+  }
+}
+
+static void wpipeline(struct mg_connection *c, int ev, void *ev_data) {
+  if (ev == MG_EV_CONNECT) {
+    mg_printf(c, "%s", "GET /ws HTTP/1.1\r\n"
+                      "Host: x\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Sec-WebSocket-Key: x\r\n\r\n"
+                      "GET /bar HTTP/1.1\r\nHost: x\r\n\r\n");
+  } else if (ev == MG_EV_READ) {
+    struct mg_str received = mg_str_n((char *) c->recv.buf, c->recv.len);
+    ASSERT(mgstrstr(received, mg_str("404")) == NULL);
+    if (mgstrstr(received, mg_str("HTTP/1.1 101 ")) != NULL)
+      *(int *) c->fn_data = 1;  // Received the valid upgrade response
+  }
+  (void) ev_data;
+}
+
 static void ew2(struct mg_connection *c, int ev, void *ev_data) {
   size_t size = 65 * 1024 + 737;
   if (ev == MG_EV_WS_OPEN) {
@@ -1068,6 +1161,27 @@ static void test_ws(void) {
   // Test that non-WS requests fail
   ASSERT(fetch(&mgr, buf, url, "GET /ws HTTP/1.0\r\n\n") == 426);
 
+  // Test that a rejected client handshake closes without opening a WebSocket
+  // and does not parse the HTTP response as WS
+  done = 0;
+  ASSERT(mg_ws_connect(&mgr, "ws://LOCALHOST:12343/ws-reject", wreject, &done,
+                       NULL) != NULL);
+  for (i = 0; i < 30 && (done & 2) == 0; i++) mg_mgr_poll(&mgr, 1);
+  ASSERT(done == 3);
+
+  // Do not process frames following CLOSE or an unknown opcode
+  done = 0;
+  ASSERT(mg_ws_connect(&mgr, "ws://LOCALHOST:12343/ws-close", wstop, &done,
+                       NULL) != NULL);
+  for (i = 0; i < 30; i++) mg_mgr_poll(&mgr, 1);
+  ASSERT(done == 1);
+
+  done = 0;
+  ASSERT(mg_ws_connect(&mgr, "ws://LOCALHOST:12343/ws-unknown", wstop, &done,
+                       NULL) != NULL);
+  for (i = 0; i < 30; i++) mg_mgr_poll(&mgr, 1);
+  ASSERT(done == 2);
+
   // Test large WS frames, over 64k
   done = 0;
   mg_ws_connect(&mgr, url, ew2, &done, NULL);
@@ -1077,6 +1191,30 @@ static void test_ws(void) {
   done = 0;
   mg_ws_connect(&mgr, url, wbad, &done, NULL);
   for (i = 0; i < 30 && done == 0; i++) mg_mgr_poll(&mgr, 1);
+  ASSERT(done == 1);
+
+  { // close on improper masking and reserved flags
+    int flags[] = {0x10, 0x20, 0x40, 0x80};
+    size_t n;
+    for (n = 0; n < sizeof(flags) / sizeof(flags[0]); n++) {
+      int flag = flags[n];
+      ASSERT(mg_ws_connect(&mgr, url, wframe, &flag, NULL) != NULL);
+      for (i = 0; i < 30 && flag != 0; i++) mg_mgr_poll(&mgr, 1);
+      ASSERT(flag == 0);
+    }
+  }
+
+  { // close on improper masking from server
+    int flag = 0x100;
+    ASSERT(mg_ws_connect(&mgr, "ws://LOCALHOST:12343/ws-mask", wframe, &flag,
+                         NULL) != NULL);
+    for (i = 0; i < 30 && flag != 0; i++) mg_mgr_poll(&mgr, 1);
+    ASSERT(flag == 0);
+  }
+
+  done = 0;
+  ASSERT(mg_connect(&mgr, "tcp://LOCALHOST:12343", wpipeline, &done) != NULL);
+  for (i = 0; i < 30; i++) mg_mgr_poll(&mgr, 1);
   ASSERT(done == 1);
 
   mg_mgr_free(&mgr);
@@ -1277,6 +1415,9 @@ static void test_http_server(void) {
                "POST /body HTTP/1.1\r\n"
                "Content-Length: 4\r\n\r\nkuku") == 200);
   ASSERT(cmpbody(buf, "kuku") == 0);
+  ASSERT(fetch(&mgr, buf, url, "%s",
+               "POST /body HTTP/1.1\r\n"
+               "Content-Length: 4\r\n\r\nku") == 0);
 
   ASSERT(fetch(&mgr, buf, url, "GET /ssi HTTP/1.1\r\n\r\n") == 301);
   ASSERT(fetch(&mgr, buf, url, "GET /ssi/ HTTP/1.1\r\n\r\n") == 200);
@@ -1546,6 +1687,30 @@ static void test_http_404(void) {
   ASSERT(mgr.conns == NULL);
 }
 
+#if MG_TLS && defined(__linux__) && MG_TLS != MG_TLS_MBED && \
+    MG_TLS != MG_TLS_WOLFSSL
+struct trunc_data {
+  size_t received;
+  bool closed;
+};
+
+static void trunc_cb(struct mg_connection *c, int ev, void *ev_data) {
+  struct trunc_data *data = (struct trunc_data *) c->fn_data;
+  if (ev == MG_EV_CONNECT) {
+    struct mg_tls_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.name = mg_str("localhost");
+    opts.ca = mg_unpacked("/certs/ca.crt");
+    mg_tls_init(c, &opts);
+    mg_printf(c, "GET /thefi HTTP/1.0\r\n\r\n");
+  } else if (ev == MG_EV_READ) {
+    data->received += (size_t) *(long *) ev_data;
+  } else if (ev == MG_EV_CLOSE) {
+    data->closed = true;
+  }
+}
+#endif
+
 static void test_tls(void) {
 #if MG_TLS
   struct mg_mgr mgr;
@@ -1587,6 +1752,42 @@ static void test_tls(void) {
                bd.len, bd.buf) == 200);
   ASSERT(cmpbody(buf, bd.buf) == 0);
   s_fetch_polls = 100;
+
+#if defined(__linux__)
+#if MG_TLS == MG_TLS_MBED || MG_TLS == MG_TLS_WOLFSSL
+  // Mbed TLS versions without TLS 1.3 are skipped; current TLS 1.3-capable
+  // versions report handshake success but no application data. wolfSSL
+  // rejects the helper's legacy session-ID echo. Investigate separately.
+  printf("SKIPPED TLS MULTIPLE/TRUNCATED RECORDS TEST, backend interoperability\n");
+#else
+  if (access("./tlshelper_server", X_OK) == 0) {
+    struct mg_str multirec = mg_unpacked("/Makefile");
+    const char *helper_url = "https://localhost:8443";
+    ASSERT(system("./tlshelper_server -d . -l https://0.0.0.0:8443 &") == 0);
+    sleep(1);
+    // Verify all buffered TLS records are delivered after transport closure.
+    ASSERT(fetch(&mgr, buf, helper_url, "GET /thefile HTTP/1.0\n\n") == 200);
+    ASSERT(multirec.buf != NULL && cmpbody(buf, multirec.buf) == 0);
+    // Verify a truncated record closes the connection without hanging.
+    {
+      struct trunc_data td = {0, false};
+      struct mg_connection *tc = mg_connect(&mgr, helper_url, trunc_cb, &td);
+      int i;
+      ASSERT(tc != NULL);
+      for (i = 0; i < 5000 && !td.closed; i++) mg_mgr_poll(&mgr, 1);
+      if (!td.closed) {
+        tc->is_closing = 1;
+        mg_mgr_poll(&mgr, 0);
+        ASSERT(false);
+      }
+      ASSERT(td.received > 0);
+    }
+    ASSERT(system("killall tlshelper_server") == 0);
+  } else {
+    printf("SKIPPED TLS MULTIPLE/TRUNCATED RECORDS TEST, tlshelper_server NOT PRESENT\n");
+  }
+#endif
+#endif
 
   // Repeat the simplest test with two-way authentication
   opts.ca = mg_unpacked("/certs/ca.crt");  // configure the server for two-way
@@ -3334,7 +3535,7 @@ static void test_http_stream_errors(void) {
     ASSERT(state.ends == 1);
     if (c.is_client) {
       ASSERT(c.send.len == 0);
-      ASSERT(c.is_closing == (cases[i].code != 200));
+      ASSERT(c.is_closing == (unsigned) (cases[i].code != 200));
     } else {
       ASSERT(mg_http_parse((char *) c.send.buf, c.send.len, &hm) > 0);
       ASSERT(mg_http_status(&hm) == cases[i].code);
@@ -3356,6 +3557,23 @@ static void test_http_upload(void) {
   const char *s = "ok (8 foo\nbar\n)\n";
 
   test_http_stream_errors();
+  // Stream a request preceded by an already processed pipelined request
+  {
+    const char *first = "GET / HTTP/1.1\r\n\r\n";
+    const char *second = "POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
+    struct mg_connection c;
+    struct mg_http_message hm;
+    size_t n = strlen(first);
+    memset(&c, 0, sizeof(c));
+    s_cr_end = 0;
+    mg_iobuf_add(&c.recv, 0, first, n);
+    mg_iobuf_add(&c.recv, c.recv.len, second, strlen(second));
+    ASSERT(mg_http_parse((char *) c.recv.buf + n, c.recv.len - n, &hm) > 0);
+    mg_http_stream_body(&c, &hm, cr_cb, NULL);
+    ASSERT(s_cr_end == 1 && s_cr_len == 3 && memcmp(s_cr_buf, "abc", 3) == 0);
+    mg_iobuf_free(&c.recv);
+    mg_iobuf_free(&c.send);
+  }
   mg_mgr_init(&mgr);
   mg_http_listen(&mgr, url, us, NULL);
   mg_http_connect(&mgr, url, uc, (void *) &s);
@@ -3906,6 +4124,10 @@ static void test_get_header_var(void) {
   struct mg_str empty = mg_str(""), bar = mg_str("bar"), baz = mg_str("baz");
   struct mg_str header = mg_str("Digest foo=\"bar\", blah,boo=baz, x=\"yy\"");
   struct mg_str bad_header = mg_str("Digest foo=\"bar");
+  struct mg_str quoted = mg_str("name=\"a; foo=bad\"; foo=bar");
+  struct mg_str escaped = mg_str("name=\"a\\\"; foo=bad\"; foo=bar");
+  struct mg_str escaped_value = mg_str("foo=\"a\\\"b\"");
+  struct mg_str escaped_expected = mg_str("a\\\"b");
   struct mg_str yy = mg_str("yy");
   // struct mg_str x = mg_http_get_header_var(header, mg_str("x"));
   // MG_INFO(("--> [%d] [%d]", (int) x.len, yy.len));
@@ -3920,6 +4142,14 @@ static void test_get_header_var(void) {
   ASSERT(mg_strcmp(bar, mg_http_get_header_var(header, mg_str("foo"))) == 0);
   ASSERT(mg_strcmp(baz, mg_http_get_header_var(header, mg_str("boo"))) == 0);
   ASSERT(mg_strcmp(yy, mg_http_get_header_var(header, mg_str("x"))) == 0);
+  ASSERT(mg_strcmp(bar, mg_http_get_header_var(
+      mg_str("xfoo=bad; foo=bar"), mg_str("foo"))) == 0);
+  ASSERT(mg_strcmp(bar, mg_http_get_header_var(quoted, mg_str("foo"))) == 0);
+  ASSERT(mg_strcmp(bar, mg_http_get_header_var(escaped, mg_str("foo"))) == 0);
+  ASSERT(mg_strcmp(escaped_expected,
+                   mg_http_get_header_var(escaped_value, mg_str("foo"))) == 0);
+  ASSERT(mg_strcmp(mg_str("x"), mg_http_get_header_var(
+      mg_str("foo=x"), mg_str("foo"))) == 0);
 }
 
 static void json_scan(struct mg_str json, int depth) {
@@ -3986,6 +4216,11 @@ static void test_json(void) {
   ASSERT(mg_json_get(json, "$[0][2]", &n) == MG_JSON_NOT_FOUND);
   ASSERT(mg_json_get(json, "$[0][1][0]", &n) == 5 && n == 1);
   ASSERT(mg_json_get(json, "$[0][1][1]", &n) == 7 && n == 1);
+
+  json = mg_str("[[],[1]]");
+  ASSERT(mg_json_get(json, "$[0][0]", &n) == MG_JSON_NOT_FOUND);
+  json = mg_str("[[1],[2]]");
+  ASSERT(mg_json_get(json, "$[0][1]", &n) == MG_JSON_NOT_FOUND);
 
   json = mg_str("[[1,2],3]");
   ASSERT(mg_json_get(json, "$", &n) == 0 && n == 9);
@@ -4548,7 +4783,7 @@ static void test_split(void) {
   ASSERT(mg_strcmp(b, mg_str("")) == 0);
 }
 
-// RFC 6979 A.2.5: P-256, SHA-256, message "sample"
+// RFC-6979 A.2.5: P-256, SHA-256, message "sample"
 static void test_p256(void) {
 #if MG_TLS == MG_TLS_BUILTIN
   static const uint8_t x[32] = {

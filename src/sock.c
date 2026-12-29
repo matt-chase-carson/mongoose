@@ -297,9 +297,18 @@ static long recv_raw(struct mg_connection *c, void *buf, size_t len) {
   long n = 0;
   if (c->is_udp) {
     union usa usa;
-    socklen_t slen = tousa(&c->rem, &usa);
+    socklen_t slen = sizeof(usa);
     n = recvfrom(FD(c), (char *) buf, len, 0, &usa.sa, &slen);
-    if (n > 0) tomgaddr(&usa, &c->rem, slen != sizeof(usa.sin));
+    if (n >= 0 && (c == c->mgr->dns4.c || c == c->mgr->dns6.c)) {
+      struct mg_addr rem;  // validate this comes from our DNS peer
+      if (n == 0) return MG_IO_WAIT;  // empty UDP is not DNS traffic
+      tomgaddr(&usa, &rem, usa.sa.sa_family == AF_INET6);
+      if (rem.is_ip6 != c->rem.is_ip6 || rem.port != c->rem.port ||
+          memcmp(rem.addr.ip, c->rem.addr.ip, rem.is_ip6 ? 16 : 4) != 0)
+        return MG_IO_WAIT;
+    } else if (n > 0) {
+      tomgaddr(&usa, &c->rem, usa.sa.sa_family == AF_INET6);
+    }
   } else {
     n = recv(FD(c), (char *) buf, len, MSG_NONBLOCKING);
   }
@@ -331,7 +340,7 @@ static void read_conn(struct mg_connection *c) {
   if (c->is_tls) {
     size_t rtls = c->rtls.len, pending = mg_tls_pending(c);
     long m = MG_IO_WAIT;
-    if (c->rtls.len < 16 * 1024 + 40) {  // TLS record, header, MAC, padding
+    if (rtls < 18437) {  // allow largest TLS record (1.2 RFC-5246 6.2.3 > 1.3)
       if (!ioalloc(c, &c->rtls)) return;
       n = recv_raw(c, (char *) &c->rtls.buf[c->rtls.len],
                    c->rtls.size - c->rtls.len);
@@ -346,9 +355,11 @@ static void read_conn(struct mg_connection *c) {
       m = mg_tls_recv(c, &c->recv.buf[c->recv.len], c->recv.size - c->recv.len);
     }
     if (n == MG_IO_ERR &&
-        (m == MG_IO_ERR || (c->rtls.len == 0 && mg_tls_pending(c) == 0) ||
-         (c->is_tls_hs && c->rtls.len == rtls &&
-          mg_tls_pending(c) == pending))) {
+        (m == MG_IO_ERR || (c->rtls.len == 0 && mg_tls_pending(c) == 0)
+#if MG_TLS == MG_TLS_BUILTIN
+         || (c->rtls.len == rtls && mg_tls_pending(c) == pending)
+#endif
+             )) {
       // Close only when we have fully drained both rtls and TLS buffers
       c->is_closing = 1;         // or there's nothing we can do about it.
       if (m < 0) m = MG_IO_ERR;  // but return last record data, see #3104

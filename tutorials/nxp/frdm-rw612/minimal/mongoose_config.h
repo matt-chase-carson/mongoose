@@ -9,10 +9,16 @@
 #define MG_ENABLE_CUSTOM_RANDOM 1
 #define MG_OTA MG_OTA_RW612
 #define MG_TLS MG_TLS_BUILTIN
+#define MQTT_CLIENT_ID "rw612"  // For tutorials/mqtt/mqtt-client
+
+#define MG_ENABLE_LFS 1
+#define MG_LFS_SIZE (128 * 1024)  // Multiple of the 4 KiB flash sector size
+#define MG_LFS_BUF_SIZE 256      // Match the RW612 flash write alignment
+// LittleFS shares the OTA staging area; files may be lost after an update
 
 #define MG_ENABLE_MDASH 0   // Set to 1 to enable https://mdash.net
 #define MG_MDASH_KEY "..."  // Edit, see https://mdash.net/docs/#mongoose-library
-#define MG_FIRMWARE_VERSION "1.0.1"
+#define MG_FIRMWARE_VERSION "rw612.1.0.1"
 
 // #define MG_DRIVER_MDC_CR 51   // RMII MDC clock divider
 // #define MG_DRIVER_MDC_HOLDTIME 3 // RMII MDC Holdtime (valid values [0-7])

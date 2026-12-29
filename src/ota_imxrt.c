@@ -1,8 +1,55 @@
 #include "flash.h"
 #include "log.h"
 #include "ota.h"
+#include "util.h"
 
 #if MG_OTA >= MG_OTA_RT1020 && MG_OTA <= MG_OTA_RT1180
+
+// Take non-specified Flash chip settings from dev board family
+#if MG_OTA == MG_OTA_RT1050
+#ifndef MG_IMXRT_HYPER
+#define MG_IMXRT_HYPER 1
+#endif
+#ifndef MG_IMXRT_SECTOR_SIZE
+#define MG_IMXRT_SECTOR_SIZE (256 * 1024)
+#endif
+#ifndef MG_IMXRT_BLOCK_SIZE
+#define MG_IMXRT_BLOCK_SIZE (256 * 1024)
+#endif
+#ifndef MG_IMXRT_PAGE_SIZE
+#define MG_IMXRT_PAGE_SIZE 512
+#endif
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (64 * 1024 * 1024)
+#endif
+#else  // rest of the boards
+#ifndef MG_IMXRT_HYPER
+#define MG_IMXRT_HYPER 0
+#endif
+#ifndef MG_IMXRT_SECTOR_SIZE
+#define MG_IMXRT_SECTOR_SIZE (4 * 1024)
+#endif
+#ifndef MG_IMXRT_BLOCK_SIZE
+#define MG_IMXRT_BLOCK_SIZE (64 * 1024)
+#endif
+#ifndef MG_IMXRT_PAGE_SIZE
+#define MG_IMXRT_PAGE_SIZE 256
+#endif
+#if MG_OTA == MG_OTA_RT1180  // now define per-board flash size
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (16 * 1024 * 1024)
+#endif
+#else  // rest of the boards
+#ifndef MG_IMXRT_FLASH_SIZE
+#define MG_IMXRT_FLASH_SIZE (8 * 1024 * 1024)
+#endif  // default flash size gate
+#endif  // per-board flash size
+#endif  // default flash settings
+
+#ifndef MG_IMXRT_PARAM_SECTOR_COUNT
+// Number of small parameter sectors at the bottom of flash
+#define MG_IMXRT_PARAM_SECTOR_COUNT 0
+#endif
 
 static bool mg_imxrt_write(void *, const void *, size_t);
 static bool mg_imxrt_swap(void);
@@ -21,12 +68,14 @@ static bool mg_imxrt_swap(void);
 #define FLEXSPI_NOR_INSTANCE 2
 #endif
 
-#if MG_OTA == MG_OTA_RT1050
-#define MG_IMXRT_SECTOR_SIZE (256 * 1024)
-#define MG_IMXRT_PAGE_SIZE 512
+#if MG_OTA == MG_OTA_RT1180
+#ifndef MG_FLEXSPI_SERIAL_CLK_FREQ
+#define MG_FLEXSPI_SERIAL_CLK_FREQ 5  // 100MHz
+#endif
 #else
-#define MG_IMXRT_SECTOR_SIZE (4 * 1024)
-#define MG_IMXRT_PAGE_SIZE 256
+#ifndef MG_FLEXSPI_SERIAL_CLK_FREQ
+#define MG_FLEXSPI_SERIAL_CLK_FREQ 7  // 133MHz
+#endif
 #endif
 
 // TODO(): fill at init, support more devices in a dynamic way
@@ -36,8 +85,10 @@ static struct mg_flash s_mg_flash_imxrt = {
     4 * 1024 * 1024,                // Size, 4mb
     MG_IMXRT_SECTOR_SIZE,           // Sector size
     MG_IMXRT_PAGE_SIZE,             // Align
+    mg_flash_read_xip,
     mg_imxrt_write,
     mg_imxrt_swap,
+    NULL,  // No init
 };
 
 struct mg_flexspi_lut_seq {
@@ -132,6 +183,7 @@ struct mg_flexspi_nor_config {
 #define MG_FLEXSPI_4PAD 2
 #define MG_FLEXSPI_8PAD 3
 
+// [1]'s 0x06 sets 6 post-read latency cycles, otherwise use a lower speed
 #define MG_FLEXSPI_QSPI_LUT                                                    \
   {                                                                            \
     [0] = MG_FLEXSPI_LUT_SEQ(MG_CMD_SDR, MG_FLEXSPI_1PAD, 0xEB, MG_RADDR_SDR,  \
@@ -154,6 +206,7 @@ struct mg_flexspi_nor_config {
                                       MG_STOP, MG_FLEXSPI_1PAD, 0x0),          \
   }
 
+// [1]'s 0x0c sets HyperBus post-address latency; use a lower speed if needed
 #define MG_FLEXSPI_HYPER_LUT                                                  \
   {                                                                           \
     [0] = MG_FLEXSPI_LUT_SEQ(MG_CMD_DDR, MG_FLEXSPI_8PAD, 0xA0, MG_RADDR_DDR, \
@@ -358,7 +411,11 @@ struct mg_flexspi_nor_driver_interface {
 #endif
 
 #if MG_OTA <= MG_OTA_RT1064
+#if MG_OTA == MG_OTA_RT1064
+#define MG_FLEXSPI_BASE 0x402A4000
+#else
 #define MG_FLEXSPI_BASE 0x402A8000
+#endif
 #define flexspi_nor                                                          \
   (*((struct mg_flexspi_nor_driver_interface **) (*(uint32_t *) 0x0020001c + \
                                                   16)))
@@ -376,15 +433,31 @@ struct mg_flexspi_nor_driver_interface {
 
 static bool s_flash_irq_disabled;
 
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+MG_IRAM static size_t flash_sector_size(volatile uint32_t *dst) {
+  char *base = (char *) s_mg_flash_imxrt.start;
+  size_t offset = (size_t) ((char *) dst - base);
+  size_t params = MG_IMXRT_PARAM_SECTOR_COUNT * MG_IMXRT_SECTOR_SIZE;
+  if (offset >= params) return MG_IMXRT_BLOCK_SIZE;
+  return s_mg_flash_imxrt.secsz;
+}
+#endif
+
 MG_IRAM static bool flash_page_start(volatile uint32_t *dst) {
   char *base = (char *) s_mg_flash_imxrt.start,
        *end = base + s_mg_flash_imxrt.size;
   volatile char *p = (char *) dst;
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  return p >= base && p < end && ((p - base) % flash_sector_size(dst)) == 0;
+#else
   return p >= base && p < end && ((p - base) % s_mg_flash_imxrt.secsz) == 0;
+#endif
 }
 
-#if MG_OTA == MG_OTA_RT1050
-// Configuration for Hyper flash memory
+#if MG_IMXRT_HYPER
+// Configuration for HyperFlash memory
+// serialClkFreq, dataValidTime, and lookupTable (MG_FLEXSPI_HYPER_LUT code)
+// must agree to flash specs
 static struct mg_flexspi_nor_config default_config = {
     .memConfig =
         {
@@ -398,8 +471,8 @@ static struct mg_flexspi_nor_config default_config = {
                 MG_BIT(6) | MG_BIT(4) | MG_BIT(3) | MG_BIT(0),
             .deviceType = 1,  // serial NOR
             .sflashPadType = 8,
-            .serialClkFreq = 7,  // 133MHz
-            .sflashA1Size = 64 * 1024 * 1024,
+            .serialClkFreq = MG_FLEXSPI_SERIAL_CLK_FREQ,
+            .sflashA1Size = MG_IMXRT_FLASH_SIZE,
             .dataValidTime = {15, 0},
             .busyOffset = 15,
             .busyBitPolarity = 1,
@@ -407,22 +480,16 @@ static struct mg_flexspi_nor_config default_config = {
             .lookupTable = MG_FLEXSPI_HYPER_LUT,
             .lutCustomSeq = MG_LUT_CUSTOM_SEQ,
         },
-    .pageSize = 512,
-    .sectorSize = 256 * 1024,
+    .pageSize = MG_IMXRT_PAGE_SIZE,
+    .sectorSize = MG_IMXRT_SECTOR_SIZE,
     .ipcmdSerialClkFreq = 1,
     .serialNorType = 1u,
-    .blockSize = 256 * 1024,
+    .blockSize = MG_IMXRT_BLOCK_SIZE,
     .isUniformBlockSize = true};
 #else
-// Note: this QSPI configuration works for RTs supporting QSPI
 // Configuration for QSPI memory
-#if MG_OTA == MG_OTA_RT1180
-#define MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ 5  // 100MHz
-#define MG_FLEXSPI_QSPI_FLASH_SIZE (16 * 1024 * 1024)
-#else
-#define MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ 7  // 133MHz
-#define MG_FLEXSPI_QSPI_FLASH_SIZE (8 * 1024 * 1024)
-#endif
+// serialClkFreq (AHB/read clock) and lookupTable (MG_FLEXSPI_QSPI_LUT code)
+// must agree to flash specs
 static struct mg_flexspi_nor_config default_config = {
     .memConfig = {.tag = MG_FLEXSPI_CFG_BLK_TAG,
                   .version = MG_FLEXSPI_CFG_BLK_VERSION,
@@ -432,13 +499,13 @@ static struct mg_flexspi_nor_config default_config = {
                   .controllerMiscOption = MG_BIT(4),
                   .deviceType = 1,  // serial NOR
                   .sflashPadType = 4,
-                  .serialClkFreq = MG_FLEXSPI_QSPI_SERIAL_CLK_FREQ,
-                  .sflashA1Size = MG_FLEXSPI_QSPI_FLASH_SIZE,
+                  .serialClkFreq = MG_FLEXSPI_SERIAL_CLK_FREQ,
+                  .sflashA1Size = MG_IMXRT_FLASH_SIZE,
                   .lookupTable = MG_FLEXSPI_QSPI_LUT},
-    .pageSize = 256,
-    .sectorSize = 4 * 1024,
+    .pageSize = MG_IMXRT_PAGE_SIZE,
+    .sectorSize = MG_IMXRT_SECTOR_SIZE,
     .ipcmdSerialClkFreq = 1,
-    .blockSize = 64 * 1024,
+    .blockSize = MG_IMXRT_BLOCK_SIZE,
     .isUniformBlockSize = false};
 #endif
 
@@ -488,8 +555,13 @@ MG_IRAM static bool flash_erase(struct mg_flexspi_nor_config *config,
 
   void *dst = (void *) ((char *) addr - (char *) s_mg_flash_imxrt.start);
 
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  bool ok = (flexspi_nor->erase(FLEXSPI_NOR_INSTANCE, config, (uint32_t) dst,
+                                flash_sector_size(addr)) == 0);
+#else
   bool ok = (flexspi_nor->erase(FLEXSPI_NOR_INSTANCE, config, (uint32_t) dst,
                                 s_mg_flash_imxrt.secsz) == 0);
+#endif
   MG_DEBUG(("Sector starting at %p erasure: %s", addr, ok ? "ok" : "fail"));
   return ok;
 }
@@ -508,9 +580,45 @@ MG_IRAM static bool mg_imxrt_erase(void *addr) {
 }
 #endif
 
+MG_IRAM static void flash_sync(void *addr, size_t len) {
+  // Include any sectors erased while programming their first page
+  size_t ss = s_mg_flash_imxrt.secsz, es = ss;
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  ss = flash_sector_size(addr);
+  es = flash_sector_size((void *) ((uintptr_t) addr + len - 1));
+#endif
+  uintptr_t start = MG_ROUND_DOWN((uintptr_t) addr, ss);
+  uintptr_t end = MG_ROUND_UP((uintptr_t) addr + len, es);
+
+  MG_DSB();
+  // Reset the FlexSPI AHB read buffers and IP FIFOs, even with CPU caches off
+  while ((MG_REG(MG_FLEXSPI_BASE + 0xe0) & 3U) != 3U) (void) 0;  // STS0
+  MG_REG(MG_FLEXSPI_BASE) |= MG_BIT(0);                         // MCR0 SWRESET
+  while (MG_REG(MG_FLEXSPI_BASE) & MG_BIT(0)) (void) 0;
+
+#if MG_OTA == MG_OTA_RT1180
+  uintptr_t cache = 0x44400000;  // XCACHE_PC (CM33)
+  if (MG_REG(cache) & MG_BIT(0)) {  // CCR ENCACHE
+    // CLCR: invalidate by physical address. Cache lines are 16 bytes
+    MG_SET_BITS(MG_REG(cache + 4), 3U << 24, MG_BIT(24) | MG_BIT(26));
+    for (; start < end; start += 16) {
+      MG_REG(cache + 8) = (uint32_t) start | MG_BIT(0);  // CSAR: address | LGO
+      while (MG_REG(cache + 8) & MG_BIT(0)) (void) 0;
+    }
+  }
+#else
+  if (MG_REG(0xe000ed14) & MG_BIT(16)) {  // CM7 SCB CCR: D-cache enabled
+    for (; start < end; start += 32) {
+      MG_REG(0xe000ef5c) = (uint32_t) start;  // DCIMVAC
+    }
+  }
+#endif
+  MG_DSB();
+}
+
 MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
   struct mg_flexspi_nor_config config, *config_ptr = &config;
-  bool ok = false;
+  bool ok = false, sync = false;
   // Interrupts must be disabled before calls to ROM API in RT1020 and 1060
   MG_ARM_DISABLE_IRQ();
   if (flexspi_nor_get_config(&config_ptr) != 0) goto fwxit;
@@ -531,6 +639,7 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
   ok = true;
 
   while (ok && src < end) {
+    sync = true;  // Erase/program may modify flash even on failure
     if (flash_page_start(dst) && flash_erase(config_ptr, dst) == false) {
       ok = false;
       break;
@@ -552,14 +661,13 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
       }
 #else
       // When supported, prefer the read API call.
-      uint32_t src_ofs =
-          (uint32_t) src - (uint32_t) s_mg_flash_imxrt.start;
-      status = flexspi_nor->read(FLEXSPI_NOR_INSTANCE, config_ptr, tmp,
-                                 src_ofs, s_mg_flash_imxrt.align);
+      uint32_t src_ofs = (uint32_t) src - (uint32_t) s_mg_flash_imxrt.start;
+      status = flexspi_nor->read(FLEXSPI_NOR_INSTANCE, config_ptr, tmp, src_ofs,
+                                 s_mg_flash_imxrt.align);
 #endif
       if (status == 0) {
-        status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr,
-                                      dst_ofs, tmp);
+        status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr, dst_ofs,
+                                      tmp);
       }
     } else {
       status = flexspi_nor->program(FLEXSPI_NOR_INSTANCE, config_ptr,
@@ -573,6 +681,7 @@ MG_IRAM static bool mg_imxrt_write(void *addr, const void *buf, size_t len) {
   }
   MG_DEBUG(("Flash write %lu bytes @ %p: %s.", len, dst, ok ? "ok" : "fail"));
 fwxit:
+  if (sync) flash_sync(addr, len);
   if (!s_flash_irq_disabled) MG_ARM_ENABLE_IRQ();
   return ok;
 }
@@ -591,7 +700,11 @@ MG_IRAM static void single_bank_swap(char *p1, char *p2, size_t s, size_t ss) {
 }
 
 MG_IRAM static bool mg_imxrt_swap(void) {
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  size_t ss = MG_IMXRT_BLOCK_SIZE;
+#else
   size_t ss = s_mg_flash_imxrt.secsz;
+#endif
   char *p1 = (char *) s_mg_flash_imxrt.start;
   char *p2 = p1 + s_mg_flash_imxrt.size / 2;
   size_t s = s_mg_flash_imxrt.size / 2 - ss;
@@ -605,7 +718,11 @@ MG_IRAM static bool mg_imxrt_swap(void) {
 }
 
 bool mg_ota_begin(size_t new_firmware_size) {
+#if MG_IMXRT_PARAM_SECTOR_COUNT > 0
+  size_t max = s_mg_flash_imxrt.size / 2 - MG_IMXRT_BLOCK_SIZE;
+#else
   size_t max = s_mg_flash_imxrt.size / 2 - s_mg_flash_imxrt.secsz;
+#endif
   if (new_firmware_size > max) {
     MG_ERROR(("Firmware %lu too big for single-bank OTA, max %lu",
               new_firmware_size, max));

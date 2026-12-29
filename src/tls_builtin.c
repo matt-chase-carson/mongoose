@@ -2,6 +2,7 @@
 #include "config.h"
 #include "printf.h"
 #include "sha256.h"
+#include "sntp.h"
 #include "tls.h"
 #include "tls_aes128.h"
 #include "tls_chacha20.h"
@@ -29,14 +30,14 @@ static const uint8_t mg_secp256r1_oid[] = {
     0x3d, 0x03, 0x01, 0x07  // 1.2.840.10045.3.1.7 secp256r1
 };
 
-/* TLS 1.3 Record Content Type (RFC8446 B.1) */
+/* TLS 1.3 Record Content Type (RFC-8446 B.1) */
 #define MG_TLS_CHANGE_CIPHER 20
 #define MG_TLS_ALERT 21
 #define MG_TLS_HANDSHAKE 22
 #define MG_TLS_APP_DATA 23
 #define MG_TLS_HEARTBEAT 24
 
-/* TLS 1.3 Handshake Message Type (RFC8446 B.3) */
+/* TLS 1.3 Handshake Message Type (RFC-8446 B.3) */
 #define MG_TLS_CLIENT_HELLO 1
 #define MG_TLS_SERVER_HELLO 2
 #define MG_TLS_ENCRYPTED_EXTENSIONS 8
@@ -48,7 +49,7 @@ static const uint8_t mg_secp256r1_oid[] = {
 #define MG_TLS_RSA_USE_CRT 1  // CRT instead of naive RSA
 
 // handshake is re-entrant, so we need to keep track of its state state names
-// refer to RFC8446#A.1
+// refer to RFC-8446 A.1
 enum mg_tls_hs_state {
   // Client state machine:
   MG_TLS_STATE_CLIENT_START,        // Send ClientHello
@@ -289,26 +290,6 @@ static void mg_tls_drop_record(struct mg_connection *c) {
   mg_iobuf_del(rio, 0, n);
 }
 
-// Remove a single TLS message from decrypted buffer, remove the wrapping
-// record if it was the last message within a record
-static void mg_tls_drop_message(struct mg_connection *c) {
-  uint32_t len;
-  struct tls_data *tls = (struct tls_data *) c->tls;
-  unsigned char *recv_buf = &c->rtls.buf[tls->recv_offset];
-  if (tls->recv_len == 0) return;
-  len = MG_LOAD_BE24(recv_buf + 1) + TLS_MSGHDR_SIZE;
-  if (tls->recv_len < len) {
-    mg_error(c, "wrong size");
-    return;
-  }
-  mg_sha256_update(&tls->sha256, recv_buf, len);
-  tls->recv_offset += len;
-  tls->recv_len -= len;
-  if (tls->recv_len == 0) {
-    mg_tls_drop_record(c);
-  }
-}
-
 // TLS1.3 secret derivation based on the key label
 static void mg_tls_derive_secret(const char *label, uint8_t *key, size_t keysz,
                                  uint8_t *data, size_t datasz, uint8_t *hash,
@@ -316,7 +297,6 @@ static void mg_tls_derive_secret(const char *label, uint8_t *key, size_t keysz,
   size_t labelsz = strlen(label);
   uint8_t secret[32];
   uint8_t packed[256] = {0, (uint8_t) hashsz, (uint8_t) labelsz};
-  // TODO: assert lengths of label, key, data and hash
   if (labelsz > 0) memmove(packed + 3, label, labelsz);
   packed[3 + labelsz] = (uint8_t) datasz;
   if (datasz > 0) memmove(packed + labelsz + 4, data, datasz);
@@ -512,8 +492,13 @@ static bool mg_tls_encrypt(struct mg_connection *c, const uint8_t *msg,
   return true;
 }
 
-static void verbose_alert(uint8_t *buf) {
-  uint8_t level = buf[0], desc = buf[1];
+static bool handle_alert(struct mg_connection *c, uint8_t *buf, size_t len) {
+  uint8_t level, desc;
+  if (len != 2) {
+    mg_error(c, "malformed alert");
+    return false;
+  }
+  level = buf[0], desc = buf[1];
   MG_LOG(desc == 0 ? MG_LL_VERBOSE : MG_LL_INFO,  // close_notify is normal
          ("TLS ALERT received: level=%d, desc=%d (%s)", level, desc,
           desc == 0    ? "close_notify"
@@ -528,6 +513,11 @@ static void verbose_alert(uint8_t *buf) {
           : desc == 46 ? "certificate_unknown"
           : desc == 48 ? "unknown_ca"
                        : "unknown"));
+  return true;
+}
+
+static bool handle_alert_record(struct mg_connection *c, uint8_t *buf) {
+  return handle_alert(c, buf + 5, MG_LOAD_BE16(buf + 3));  // length is >= 5
 }
 
 // read an encrypted record, decrypt it in place
@@ -557,11 +547,7 @@ static int mg_tls_recv_record(struct mg_connection *c) {
     } else if (rio->buf[0] == MG_TLS_CHANGE_CIPHER) {  // skip CCS
       mg_tls_drop_record(c);
     } else if (rio->buf[0] == MG_TLS_ALERT) {  // Skip Alerts
-      if (rio->len >= 7) {
-        verbose_alert(&rio->buf[5]);
-      } else {
-        MG_INFO(("TLS ALERT packet received (short)"));
-      }
+      if (!handle_alert_record(c, rio->buf)) return -1;
       mg_tls_drop_record(c);
     } else {
       mg_error(c, "unexpected packet");
@@ -570,7 +556,7 @@ static int mg_tls_recv_record(struct mg_connection *c) {
   }
 
   msgsz = MG_LOAD_BE16(rio->buf + 3);
-  msg = rio->buf + 5;
+  msg = rio->buf + TLS_RECHDR_SIZE;
   if (msgsz < 17) {
     mg_error(c, "wrong size");
     return -1;
@@ -617,10 +603,12 @@ static int mg_tls_recv_record(struct mg_connection *c) {
   }
 #endif
 
+  c->is_client ? tls->enc.sseq++ : tls->enc.cseq++;
   r = msgsz - 16 - 1;
-  tls->content_type = msg[msgsz - 16 - 1];
+  while (r > 0 && msg[r] == 0) r--;  // Skip padding
+  tls->content_type = msg[r];
   if (tls->content_type == MG_TLS_ALERT) {  // Process Alerts
-    verbose_alert(msg);
+    if (!handle_alert(c, msg, (size_t) r)) return -1;
     if (msg[0] == 2) {
       mg_error(c, "TLS Fatal alert");
       return -1;
@@ -628,11 +616,48 @@ static int mg_tls_recv_record(struct mg_connection *c) {
       mg_tls_drop_record(c);
       return MG_IO_WAIT;
     }
+  } else if (tls->content_type != MG_TLS_HANDSHAKE &&
+             tls->content_type != MG_TLS_APP_DATA) {
+    mg_error(c, "unexpected content type");
+    return -1;
   }
   tls->recv_offset = (size_t) msg - (size_t) rio->buf;
-  tls->recv_len = (size_t) msgsz - 16 - 1;
-  c->is_client ? tls->enc.sseq++ : tls->enc.cseq++;
+  tls->recv_len = (size_t) r;
   return r;
+}
+
+// Did we decrypt a complete handshake message in the c->rtls buffer?
+static int mg_tls_recv_hs_message(struct mg_connection *c) {
+  struct tls_data *tls = (struct tls_data *) c->tls;
+  unsigned char *buf;
+  uint32_t len;
+  int r = mg_tls_recv_record(c);
+  if (r < 0) return r;
+  if (tls->content_type != MG_TLS_HANDSHAKE) {
+    mg_error(c, "unexpected content type");
+    return -1;
+  }
+  buf = &c->rtls.buf[tls->recv_offset];
+  if (tls->recv_len < TLS_MSGHDR_SIZE ||
+      (len = MG_LOAD_BE24(buf + 1) + TLS_MSGHDR_SIZE) > tls->recv_len) {
+    mg_error(c, "wrong size");
+    return -1;
+  }
+  return (int) len;
+}
+
+// Remove a single TLS message from our decrypted buffer, remove the wrapping
+// record if it was the last message within a record
+static void mg_tls_drop_message(struct mg_connection *c) {
+  struct tls_data *tls = (struct tls_data *) c->tls;
+  unsigned char *recv_buf = &c->rtls.buf[tls->recv_offset];
+  uint32_t len = MG_LOAD_BE24(recv_buf + 1) + TLS_MSGHDR_SIZE;
+  mg_sha256_update(&tls->sha256, recv_buf, len);
+  tls->recv_offset += len;
+  tls->recv_len -= len;
+  if (tls->recv_len == 0) {
+    mg_tls_drop_record(c);
+  }
 }
 
 // Hash the CertificateVerify content: SHA-256 into hash, and if hash384 is not
@@ -761,8 +786,8 @@ static bool mg_tls_server_send_hello(struct mg_connection *c) {
 
   // calculate P-256 keyshare and the shared secret
   pub[0] = 0x04;  // uncompressed point 0x04 || X || Y
-  if (!mg_p256_make_key(pub + 1, prv) ||
-      !mg_p256_shared_secret(tls->p256_peer, prv, tls->ecdhe_sec)) {
+  if (mg_p256_make_key(pub + 1, prv) == 0 ||
+      mg_p256_shared_secret(tls->p256_peer, prv, tls->ecdhe_sec) == 0) {
     mg_bzero(prv, sizeof(prv));
     mg_error(c, "bad key");
     return false;
@@ -773,7 +798,7 @@ static bool mg_tls_server_send_hello(struct mg_connection *c) {
   hello[0] = 0x02;  // server hello, tls 1.2
   MG_STORE_BE24(hello + 1, n - 4);
   hello[4] = 0x03, hello[5] = 0x03;
-  if (!mg_random(hello + 6, 32)) {  // server random, RFC 8446 4.1.3
+  if (!mg_random(hello + 6, 32)) {  // server random, RFC-8446 4.1.3
     mg_error(c, "RNG");
     return false;
   }
@@ -807,14 +832,14 @@ static bool mg_tls_server_send_hello(struct mg_connection *c) {
   return true;
 }
 
-// HelloRetryRequest random, SHA-256 of "HelloRetryRequest", RFC 8446 4.1.3
+// HelloRetryRequest random, SHA-256 of "HelloRetryRequest", RFC-8446 4.1.3
 static const uint8_t hrr_random[32] = {
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c,
     0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb,
     0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c};
 
 // put HelloRetryRequest record into wio buffer, asking for a P-256 key share.
-// Replace ClientHello in the transcript with message_hash, RFC 8446 4.4.1
+// Replace ClientHello in the transcript with message_hash, RFC-8446 4.4.1
 static bool mg_tls_server_send_hrr(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   struct mg_iobuf *wio = &tls->send;
@@ -1175,25 +1200,26 @@ static bool mg_tls_send_cert_verify(struct mg_connection *c, bool is_client) {
     // EC certificate verify packet
     uint8_t verify[82] = {0x0f, 0x00, 0x00, 0x00, 0x04, 0x03, 0x00, 0x00};
     size_t sigsz, verifysz = 0;
-    int adj1, adj2;
+    size_t n1, n2, z1, z2;
     uint8_t sig[64] = {0};
-    if (!mg_p256_sign(tls->ec_key, hash, sizeof(hash), sig)) {
+    uint8_t *p1 = sig, *p2 = sig + 32;
+    if (mg_p256_sign(tls->ec_key, hash, sizeof(hash), sig) != 1) {
       mg_error(c, "P-256 sign");
       return false;
     }
-    adj1 = sig[0] == 0 && !(sig[1] & 0x80) ? -1 : !!(sig[0] & 0x80);
-    adj2 = sig[32] == 0 && !(sig[33] & 0x80) ? -1 : !!(sig[32] & 0x80);
+    for (n1 = 32; n1 > 1 && p1[0] == 0 && !(p1[1] & 0x80); n1--) p1++;
+    for (n2 = 32; n2 > 1 && p2[0] == 0 && !(p2[1] & 0x80); n2--) p2++;
+    z1 = (p1[0] & 0x80) ? 1 : 0;
+    z2 = (p2[0] & 0x80) ? 1 : 0;
     verify[8] = 0x30;  // ASN.1 SEQUENCE
-    verify[9] = (uint8_t) (68 + adj1 + adj2);
+    verify[9] = (uint8_t) (4 + n1 + z1 + n2 + z2);
     verify[10] = 0x02;  // ASN.1 INTEGER
-    verify[11] = (uint8_t) (32 + adj1);
-    memmove(verify + (size_t) (12 + (adj1 > 0)), sig + (size_t) (adj1 < 0),
-            (size_t) (32 - (adj1 < 0)));
-    verify[12 + 32 + adj1] = 0x02;  // ASN.1 INTEGER
-    verify[13 + 32 + adj1] = (uint8_t) (32 + adj2);
-    memmove(verify + (size_t) (14 + 32 + adj1 + (adj2 > 0)),
-            sig + (size_t) (32 + (adj2 < 0)), (size_t) (32 - (adj2 < 0)));
-    sigsz = (size_t) (70 + adj1 + adj2);
+    verify[11] = (uint8_t) (n1 + z1);
+    memmove(verify + 12 + z1, p1, n1);
+    verify[12 + n1 + z1] = 0x02;  // ASN.1 INTEGER
+    verify[13 + n1 + z1] = (uint8_t) (n2 + z2);
+    memmove(verify + 14 + n1 + z1 + z2, p2, n2);
+    sigsz = 6 + n1 + z1 + n2 + z2;
     verifysz = 8U + sigsz;
     verify[3] = (uint8_t) (sigsz + 4);
     verify[7] = (uint8_t) sigsz;
@@ -1220,22 +1246,21 @@ static bool mg_tls_server_send_finish(struct mg_connection *c) {
 static int mg_tls_server_recv_finish(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  // we have to backup sha256 value to restore it later, since Finished record
-  // is exceptional and is not supposed to be added to the rolling hash
-  // calculation.
-  mg_sha256_ctx sha256 = tls->sha256;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  mg_sha256_ctx sha256;
+  int len = mg_tls_recv_hs_message(c);
+  if (len < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_FINISHED) {
-    mg_error(c, "expected Finish but got msg 0x%02x", recv_buf[0]);
+    mg_error(c, "expected Finished but got msg 0x%02x", recv_buf[0]);
     return -1;
   }
-  mg_tls_drop_message(c);
-
-  // restore hash
-  tls->sha256 = sha256;
+  if (len != 36 || tls->recv_len != 36) {  // must end at a record boundary;
+    mg_error(c, "wrong size");  // keys change afterwards. RFC-8446 5.1
+    return -1;
+  }
+  // we have to backup and restore the sha256 value, Finished is exceptional
+  // and is not supposed to be added to the rolling hash calculation.
+  sha256 = tls->sha256, mg_tls_drop_message(c), tls->sha256 = sha256;
   return 0;
 }
 
@@ -1309,7 +1334,7 @@ static bool mg_tls_client_send_hello(struct mg_connection *c) {
   }
 
   // calc+fill keyshare; X || Y, sent as an uncompressed point 0x04 || X || Y
-  if (!mg_p256_make_key(msg_client_hello + 95, tls->p256_cli)) {
+  if (mg_p256_make_key(msg_client_hello + 95, tls->p256_cli) == 0) {
     mg_error(c, "P-256 key");
     return false;
   }
@@ -1359,8 +1384,8 @@ static int mg_tls_client_recv_hello(struct mg_connection *c) {
     return MG_IO_WAIT;
   }
   if (rio->buf[0] != MG_TLS_HANDSHAKE || rio->len < 6 || rio->buf[5] != MG_TLS_SERVER_HELLO) {
-    if (rio->buf[0] == MG_TLS_ALERT && rio->len >= 7) {
-      verbose_alert(&rio->buf[5]);
+    if (rio->buf[0] == MG_TLS_ALERT) {
+      if (!handle_alert_record(c, rio->buf)) return -1;
       mg_error(c, "TLS error alert");
       return -1;
     }
@@ -1399,8 +1424,8 @@ static int mg_tls_client_recv_hello(struct mg_connection *c) {
       return -1;
     }
     if (key_exchange_len != 65 || key_exchange[0] != 0x04 ||
-        !mg_p256_shared_secret(key_exchange + 1, tls->p256_cli,
-                               tls->ecdhe_sec)) {  // Validates the point
+        mg_p256_shared_secret(key_exchange + 1, tls->p256_cli,
+                               tls->ecdhe_sec) == 0) {  // Validates the point
       mg_error(c, "bad key");
       return -1;
     }
@@ -1418,9 +1443,7 @@ fail:
 static int mg_tls_client_recv_ext(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  if (mg_tls_recv_hs_message(c) < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_ENCRYPTED_EXTENSIONS) {
     mg_error(c, "expected server extensions but got msg 0x%02x", recv_buf[0]);
@@ -1478,7 +1501,8 @@ static uint64_t asnt2t(uint8_t *v, uint8_t type) {
 }
 
 static int mg_tls_parse_cert_der(void *buf, size_t dersz,
-                                 struct mg_tls_cert *cert) {
+                                 struct mg_tls_cert *cert,
+                                 struct mg_der_tlv *opt) {
   uint8_t *tbs, *der = (uint8_t *) buf;
   size_t tbssz;
   struct mg_der_tlv root, tbs_cert, field, algo;  // pubkey, signature;
@@ -1618,6 +1642,7 @@ static int mg_tls_parse_cert_der(void *buf, size_t dersz,
     cert->pubkey = mg_str_n((char *) pki_key.value + 1, pki_key.len - 1);
   }
 
+  if (opt != NULL) *opt = tbs_cert;
   { // parse optional fields
     int r; // unique ids
     while ((r = mg_der_next(&tbs_cert, &field)) > 0 && field.type == 0xa1);
@@ -1673,24 +1698,38 @@ static int countdots(struct mg_str s) {
   return count;
 }
 
-static int mg_tls_verify_cert_san(const uint8_t *der, size_t dersz,
+static int mg_tls_verify_cert_san(struct mg_der_tlv opt,
                                   const char *server_name,
                                   struct mg_addr *ref_ip) {
-  struct mg_der_tlv root, field, name;
+  struct mg_der_tlv field, ext, entry, oid, name;
   int r;
-  bool is_addr = ref_ip != NULL;
-  if (mg_der_parse((uint8_t *) der, dersz, &root) < 0) {
-    MG_ERROR(("failed to parse certificate"));
+  bool is_addr = ref_ip != NULL, found = false;
+  while ((r = mg_der_next(&opt, &field)) > 0 && // skip optional unique ID
+         (field.type == 0x81 || field.type == 0x82));
+  if (r < 0) return -1;
+  if (r == 0) return 0;  // No extensions
+  if (field.type != 0xa3 || opt.len != 0 ||
+      mg_der_next(&field, &ext) <= 0 || ext.type != 0x30 || field.len != 0)
     return -1;
+  while ((r = mg_der_next(&ext, &entry)) > 0) {
+    if (entry.type != 0x30 || mg_der_next(&entry, &oid) <= 0 || oid.type != 0x06)
+      return -1; // sequence
+    if (oid.len == 3 && memcmp(oid.value, "\x55\x1d\x11", 3) == 0) {  // SAN
+      if (mg_der_next(&entry, &field) <= 0) return -1;
+      if (field.type == 0x01 &&   // Optional critical flag
+          (field.len != 1 || mg_der_next(&entry, &field) <= 0)) return -1;
+      if (field.type != 0x04 || entry.len != 0) return -1; // octet string
+      found = true;
+      break;
+    }
   }
-  if ((r = mg_der_find_oid(&root, (uint8_t *) "\x55\x1d\x11", 3, &field)) < 0) {
+  if (r < 0) {
     MG_ERROR(("failed to extract SAN"));
     return -1;
-  } else if (r == 0) {
-    return 0;   // No SAN
   }
+  if (!found) return 0;  // No SAN
   if (mg_der_parse(field.value, field.len, &field) < 0 || field.type != 0x30) {
-    MG_ERROR(("SAN is not a constructed object"));  // RFC 5280 4.2.1.6
+    MG_ERROR(("SAN is not a constructed object"));  // RFC-5280 4.2.1.6
     return -1;
   }
   while (mg_der_next(&field, &name) > 0) {
@@ -1781,14 +1820,14 @@ static bool mg_tls_verify_cert_signature(const struct mg_tls_cert *cert,
   }
 }
 
-static int mg_tls_verify_cert_cn(struct mg_der_tlv *subj, const char *host) {
+static bool mg_tls_verify_cert_cn(struct mg_der_tlv *subj, const char *host) {
   struct mg_der_tlv v;
-  int matched = 0;
+  bool matched = false;
   if (mg_der_find_oid(subj, (uint8_t *) "\x55\x04\x03", 3, &v) > 0) {
     struct mg_str hn, cn;
     MG_VERBOSE(("using CN: %.*s <-> %s", v.len, v.value, host));
     hn = mg_str(host), cn = mg_str_n((char *) v.value, v.len);
-    matched = (int) (countdots(hn) == countdots(cn) && mg_match(hn, cn, NULL));
+    matched = (countdots(hn) == countdots(cn) && mg_match(hn, cn, NULL));
   }
   return matched;
 }
@@ -1803,7 +1842,7 @@ static int tls_bundle_find(struct tls_data *tls, struct mg_der_tlv *name,
   tgt = mg_str_n((const char *) v.value, v.len);
   for (i = 0; i < tls->ca_bundle_len; i++, p++) {
     struct mg_str subj;
-    if (mg_tls_parse_cert_der(p->buf, p->len, cert) < 0 ||
+    if (mg_tls_parse_cert_der(p->buf, p->len, cert, NULL) < 0 ||
         mg_der_find_oid(&cert->subj, (uint8_t *) "\x55\x04\x03", 3, &v) <= 0) {
       MG_ERROR(("failed to parse certificate #%u in bundle", i + 1));
       continue; // skip this certificate but don't halt the process
@@ -1820,10 +1859,9 @@ bool mg_aton_(struct mg_str str, struct mg_addr *addr);
 static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
+  int len = mg_tls_recv_hs_message(c);
 
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  if (len < 0) return -1;
 
   recv_buf = &c->rtls.buf[tls->recv_offset];
 
@@ -1840,7 +1878,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
     return -1;
   }
 
-  if (tls->recv_len < 13) { // 8 + 3 + 2, chain len + cert len + ext len
+  if (len < 13) { // 8 + 3 + 2, chain len + cert len + ext len
     mg_error(c, "certificate list too short");
     return -1;
   }
@@ -1849,15 +1887,14 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
     // Normally, there are 2-3 certs in a chain (when is_client)
     struct mg_tls_cert certs[8];
     int certnum = 0;
-    uint32_t full_cert_chain_len = MG_LOAD_BE24(recv_buf + 1);
     uint32_t cert_chain_len = MG_LOAD_BE24(recv_buf + 5);
     uint8_t *p = recv_buf + 8;
-    uint8_t *endp = recv_buf + cert_chain_len + 8;
+    uint8_t *endp = recv_buf + len;
     bool found_ca = false;
     struct mg_tls_cert ca;
 
-    if (cert_chain_len != full_cert_chain_len - 4 || cert_chain_len > (tls->recv_len - 8)) {
-      MG_ERROR(("full chain length: %d, chain length: %d, msg length: %d", full_cert_chain_len, cert_chain_len, tls->recv_len));
+    if (cert_chain_len != (uint32_t) (len - 8)) {
+      MG_ERROR(("chain length: %d, msg length: %d", cert_chain_len, len));
       mg_error(c, "invalid certificate chain length");
       return -1;
     }
@@ -1866,7 +1903,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
     memset(&ca, 0, sizeof(ca));
 
     if (tls->ca_der.len > 0) { // single cert or server
-      if (mg_tls_parse_cert_der(tls->ca_der.buf, tls->ca_der.len, &ca) < 0) {
+      if (mg_tls_parse_cert_der(tls->ca_der.buf, tls->ca_der.len, &ca, NULL) < 0) {
         mg_error(c, "failed to parse CA certificate");
         return -1;
       }
@@ -1875,6 +1912,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
 
     while (p < endp) {
       struct mg_tls_cert *ci = &certs[certnum++];
+      struct mg_der_tlv opt;
       uint32_t certsz;
       uint16_t certext;
       uint8_t *cert = p + 3;
@@ -1895,7 +1933,7 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
         return -1;
       }
 
-      if (mg_tls_parse_cert_der(cert, certsz, ci) < 0) {
+      if (mg_tls_parse_cert_der(cert, certsz, ci, &opt) < 0) {
         // Servers may append certificates that are not part of the path, and
         // use algorithms we lack (RFC-8446 4.4.2). End the chain here: the
         // last good certificate must still verify against a trusted CA below
@@ -1915,11 +1953,11 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
           bool is_addr;
           int san;
           is_addr = mg_aton_(mg_str_s(tls->hostname), &addr);
-          san = mg_tls_verify_cert_san(cert, certsz, tls->hostname,
+          san = mg_tls_verify_cert_san(opt, tls->hostname,
                                        is_addr ? &addr : NULL);
-          if (san < 0 ||  // RFC 6125 6.4.4 allow legacy fallback to CN
-              (san == 0 && (is_addr || mg_tls_verify_cert_cn(
-                                           &ci->subj, tls->hostname) <= 0))) {
+          if (san < 0 ||  // RFC-6125 6.4.4 allow legacy fallback to CN
+              (san == 0 &&
+               (is_addr || !mg_tls_verify_cert_cn(&ci->subj, tls->hostname)))) {
             mg_error(c, "failed to verify host");
             return -1;
           }
@@ -2005,18 +2043,16 @@ static int mg_tls_recv_cert(struct mg_connection *c, bool is_client) {
 static int mg_tls_recv_cert_verify(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  int len = mg_tls_recv_hs_message(c);
+  if (len < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_CERTIFICATE_VERIFY) {
     mg_error(c, "expected %s certificate verify but got msg 0x%02x",
              c->is_client ? "server" : "client", recv_buf[0]);
     return -1;
   }
-  if (tls->recv_len < 8) {
-    mg_error(c, "server certificate verify is too short: %d bytes",
-             tls->recv_len);
+  if (len < 8) {
+    mg_error(c, "server certificate verify is too short: %d bytes", len);
     return -1;
   }
 
@@ -2030,9 +2066,9 @@ static int mg_tls_recv_cert_verify(struct mg_connection *c) {
     uint16_t sigalg = MG_LOAD_BE16(recv_buf + 4);
     uint16_t siglen = MG_LOAD_BE16(recv_buf + 6);
     uint8_t *sigbuf = recv_buf + 8;
-    if (siglen > tls->recv_len - 8) {
+    if (siglen != len - 8) {
       mg_error(c, "invalid certverify signature length: %d, expected %d",
-               siglen, tls->recv_len - 8);
+               siglen, len - 8);
       return -1;
     }
     MG_VERBOSE(
@@ -2128,12 +2164,15 @@ static int mg_tls_recv_cert_verify(struct mg_connection *c) {
 static int mg_tls_client_recv_finish(struct mg_connection *c) {
   struct tls_data *tls = (struct tls_data *) c->tls;
   unsigned char *recv_buf;
-  if (mg_tls_recv_record(c) < 0) {
-    return -1;
-  }
+  int len = mg_tls_recv_hs_message(c);
+  if (len < 0) return -1;
   recv_buf = &c->rtls.buf[tls->recv_offset];
   if (recv_buf[0] != MG_TLS_FINISHED) {
-    mg_error(c, "expected server finished but got msg 0x%02x", recv_buf[0]);
+    mg_error(c, "expected Finished but got msg 0x%02x", recv_buf[0]);
+    return -1;
+  }
+  if (len != 36 || tls->recv_len != 36) {  // must end at a record boundary;
+    mg_error(c, "wrong size");  // keys change afterwards. RFC-8446 5.1
     return -1;
   }
   mg_tls_drop_message(c);
@@ -2352,7 +2391,7 @@ static int mg_rsa_parse_der_int(const uint8_t **p, const uint8_t *end,
   return 0;
 }
 
-// RFC 5915 ECPrivateKey ::= SEQUENCE {
+// RFC-5915 ECPrivateKey ::= SEQUENCE {
 //   version INTEGER { ecPrivkeyVer1(1) },
 //   privateKey OCTET STRING,
 //   parameters [0] ECParameters {{ NamedCurve }} OPTIONAL,
@@ -2755,8 +2794,8 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
       mg_error(c, "hostname too long");
       return;
     }
-    strncpy((char *) tls->hostname, opts->name.buf, sizeof(tls->hostname) - 1);
-    tls->hostname[opts->name.len] = 0;
+    memcpy(tls->hostname, opts->name.buf, opts->name.len);
+    tls->hostname[opts->name.len] = '\0';
   }
 
   // server CA certificate; parse PEM [bundle] or DER
@@ -2769,15 +2808,16 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
       tls->ca_bundle_der = all_certs;
       MG_VERBOSE(("%d-cert bundle", cert_count));
     } else if (cert_count > 0) {
-      tls->ca_der.buf = all_certs[0].buf;
-      tls->ca_der.len = all_certs[0].len;
+      int i;
+      tls->ca_der = all_certs[0];
+      for (i = 1; i < cert_count; i++) mg_free((void *) all_certs[i].buf);
       mg_free(all_certs);
-    } else { // parse again for a possible DER (or a truncated begin string)
+    } else {  // parse again for a possible DER (or a truncated begin string)
       if (mg_parse_pem(opts->ca, mg_str_s("CERTIFICATE"), &tls->ca_der) < 0) {
         mg_error(c, "Failed to load CA certificate");
         return;
       }
-    } // ca_bundle_len != 0 && ca_der.len = 0 => bundle
+    }  // ca_bundle_len != 0 && ca_der.len = 0 => bundle
     if (!c->is_client) tls->is_twoway = true;  // server + CA: two-way auth
   }
 
@@ -2796,8 +2836,7 @@ void mg_tls_init(struct mg_connection *c, const struct mg_tls_opts *opts) {
     int cert_count = mg_parse_pem_certs(opts->cert, &all_certs);
 
     if (cert_count > 0) {
-      tls->cert_der.buf = all_certs[0].buf;
-      tls->cert_der.len = all_certs[0].len;
+      tls->cert_der = all_certs[0];
       if (cert_count > 1) {
         tls->chain_len = (size_t) cert_count;
         tls->chain_der = all_certs;
@@ -2958,7 +2997,7 @@ long mg_tls_recv(struct mg_connection *c, void *buf, size_t len) {
   for (;;) {
     r = mg_tls_recv_record(c);
     if (r < 0) return r;
-    if (tls->content_type == MG_TLS_APP_DATA) break;
+    if (tls->content_type == MG_TLS_APP_DATA && tls->recv_len > 0) break;
     tls->recv_len = 0;
     mg_tls_drop_record(c);
   }

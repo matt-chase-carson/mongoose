@@ -1,4 +1,7 @@
 #include "net_builtin.h"
+#include "log.h"
+#include "phy.h"
+#include "util.h"
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_XMC7) && MG_ENABLE_DRIVER_XMC7
 
@@ -146,7 +149,8 @@ static bool mg_tcpip_driver_xmc7_init(struct mg_tcpip_if *ifp) {
 
   // init phy
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
-  mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_phy_init(&phy, d->phy_addr, MG_PHY_RGMII);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   (void) d;
   return true;

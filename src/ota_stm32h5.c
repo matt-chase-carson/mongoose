@@ -1,19 +1,23 @@
 #include "flash.h"
 #include "log.h"
 #include "ota.h"
+#include "util.h"
 
 #if MG_OTA == MG_OTA_STM32H5 || MG_OTA == MG_OTA_STM32C5
 
 static bool mg_stm32h5_write(void *, const void *, size_t);
 static bool mg_stm32h5_swap(void);
+static bool mg_stm32h5_init(struct mg_flash *);
 
 static struct mg_flash s_mg_flash_stm32h5 = {
     (void *) 0x08000000,  // Start
-    0,                    // Size, FLASHSIZE_BASE
+    0,                    // Size, FLASHSIZE_BASE, set by init
     8 * 1024,             // Sector size, 8k
     16,                   // Align, 128 bit
+    mg_flash_read_xip,
     mg_stm32h5_write,
     mg_stm32h5_swap,
+    mg_stm32h5_init,
 };
 
 #define MG_FLASH_BASE 0x40022000          // Base address of the flash controller
@@ -146,8 +150,14 @@ static bool mg_stm32h5_write(void *addr, const void *buf, size_t len) {
   return ok;
 }
 
+// Fills the flash size, read from the chip
+static bool mg_stm32h5_init(struct mg_flash *flash) {
+  flash->size = flash_size();
+  return true;
+}
+
 bool mg_ota_begin(size_t new_firmware_size) {
-  s_mg_flash_stm32h5.size = flash_size();
+  mg_stm32h5_init(&s_mg_flash_stm32h5);
 #ifdef __ZEPHYR__
   *((uint32_t *)0xE000ED94) = 0;
   MG_DEBUG(("Jailbreak %s", *((uint32_t *)0xE000ED94) == 0 ? "successful" : "failed"));

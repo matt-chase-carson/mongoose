@@ -1,4 +1,7 @@
 #include "net_builtin.h"
+#include "log.h"
+#include "phy.h"
+#include "util.h"
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_SAME54) && \
     MG_ENABLE_DRIVER_SAME54
@@ -125,6 +128,7 @@ static bool mg_tcpip_driver_same54_init(struct mg_tcpip_if *ifp) {
 
   struct mg_phy phy = {eth_read_phy, eth_write_phy};
   mg_phy_init(&phy, d->phy_addr, 0);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   for (int i = 0; i < ETH_DESC_CNT; i++) {   // Init TX descriptors
     s_txdesc[i][0] = (uint32_t) s_txbuf[i];  // Point to data buffer

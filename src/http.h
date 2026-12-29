@@ -25,6 +25,10 @@ struct mg_http_message {
 };
 
 // Options for mg_http_serve_dir() and mg_http_serve_file().
+// SSI templates and includes must be application-controlled. They read
+// directly from the underlying filesystem; configure its permissions.
+// A virtual include directly concatenates root_dir and its argument. End
+// root_dir with a separator to avoid unintended sibling paths.
 struct mg_http_serve_opts {
   const char *root_dir;       // Root directory for serving files, e.g. "/web"
   const char *ssi_pattern;    // Pattern for Server-Side Include files, e.g. "#.shtml". NULL disables SSI
@@ -112,7 +116,7 @@ struct mg_connection *mg_http_connect(struct mg_mgr *, const char *url,
 //   uses opts->ssi_pattern when configured. opts->enable_delete enables
 //   DELETE; opts->enable_upload enables POST/PUT, writing the whole body to
 //   a file - see mg_http_serve_upload() to also stream big uploads without
-//   buffering.
+//   buffering. Do see struct mg_http_serve_opts above for more options
 void mg_http_serve_dir(struct mg_connection *, struct mg_http_message *hm,
                        const struct mg_http_serve_opts *);
 
@@ -180,6 +184,7 @@ void mg_http_bauth(struct mg_connection *, const char *user, const char *pass);
 
 // Extracts a named parameter from a header value string s.
 // E.g. for s="multipart/form-data; boundary=abc", v="boundary" returns "abc".
+// Escaped characters in quoted values are not unescaped.
 struct mg_str mg_http_get_header_var(struct mg_str s, struct mg_str v);
 
 // Iterates over parts of a multipart/form-data body.

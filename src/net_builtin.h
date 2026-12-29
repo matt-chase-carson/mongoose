@@ -40,6 +40,7 @@ enum {
   MG_TCPIP_EV_WIFI_CONNECT_ERR,  // Wi-Fi connection failed       driver and chip specific
   MG_TCPIP_EV_DRIVER,            // Driver-defined event          driver specific
   MG_TCPIP_EV_STATE6_CHANGE,     // IPv6 link state changed       uint8_t *(&ifp->state6)
+  MG_TCPIP_EV_PHY_INIT,          // PHY initialised               struct mg_phy *
   MG_TCPIP_EV_USER               // Starting ID for user-defined events
 };
 // clang-format on
@@ -128,46 +129,42 @@ void mg_tcpip_free(struct mg_tcpip_if *);
 // the queue is full.
 void mg_tcpip_qwrite(void *buf, size_t len, struct mg_tcpip_if *ifp);
 
+// Delivers an interface event to the protocol and user handlers
+void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data);
+
 // Sends a broadcast ARP who-has request for ip. mac may be NULL for a plain
 // broadcast, or a non-NULL hint to set the target MAC field in the request.
 void mg_tcpip_arp_request(struct mg_tcpip_if *ifp, uint32_t ip, uint8_t *mac);
 
+extern const uint8_t mcast_addr[6];  // Multicast MAC address programmed by drivers
+
 // Built-in hardware drivers. Assign one to mg_tcpip_if.driver before calling
-// mg_tcpip_init(). Each driver also requires a corresponding driver_data
-// struct; see the matching driver header for details.
-extern struct mg_tcpip_driver mg_tcpip_driver_stm32f;
-extern struct mg_tcpip_driver mg_tcpip_driver_w5500;
-extern struct mg_tcpip_driver mg_tcpip_driver_w5100;
-extern struct mg_tcpip_driver mg_tcpip_driver_tm4c;
-extern struct mg_tcpip_driver mg_tcpip_driver_tms570;
-extern struct mg_tcpip_driver mg_tcpip_driver_stm32h;
-extern struct mg_tcpip_driver mg_tcpip_driver_imxrt;
-extern struct mg_tcpip_driver mg_tcpip_driver_same54;
-extern struct mg_tcpip_driver mg_tcpip_driver_cmsis;
-extern struct mg_tcpip_driver mg_tcpip_driver_ra;
-extern struct mg_tcpip_driver mg_tcpip_driver_xmc;
-extern struct mg_tcpip_driver mg_tcpip_driver_xmc7;
-extern struct mg_tcpip_driver mg_tcpip_driver_pico_w;
-extern struct mg_tcpip_driver mg_tcpip_driver_rw612;
-extern struct mg_tcpip_driver mg_tcpip_driver_cyw;
-extern struct mg_tcpip_driver mg_tcpip_driver_nxp_wifi;
-extern struct mg_tcpip_driver mg_tcpip_driver_st67w6;
-extern struct mg_tcpip_driver mg_tcpip_driver_atcmd;
-extern struct mg_tcpip_driver mg_tcpip_driver_netc;
-
-#include "drivers/mg24.h"
+// mg_tcpip_init(). See the matching driver header for configuration and
+// initialisation helpers.
+#include "drivers/at_cmd.h"
+#include "drivers/cmsis.h"
+#include "drivers/cyw.h"
+#include "drivers/esp32.h"
+#include "drivers/imxrt.h"
 #include "drivers/mcxw71.h"
+#include "drivers/mg24.h"
+#include "drivers/netc.h"
 #include "drivers/nrf52.h"
+#include "drivers/nxp_wifi.h"
+#include "drivers/pico-w.h"
+#include "drivers/ra.h"
+#include "drivers/rw612.h"
 #include "drivers/rw612w.h"
-
-// SPI bus abstraction for SPI-attached network chips (e.g. W5500).
-// Populate and assign to the driver's driver_data field.
-struct mg_tcpip_spi {
-  void *spi;                                                   // Opaque SPI bus handle passed to all callbacks
-  void (*begin)(void *);                                       // Assert chip-select (start of transaction)
-  void (*end)(void *);                                         // Deassert chip-select (end of transaction)
-  void (*txn)(void *, uint8_t *write, uint8_t *read, size_t); // Full-duplex transfer: write and read len bytes simultaneously
-};
+#include "drivers/same54.h"
+#include "drivers/st67w6.h"
+#include "drivers/stm32f.h"
+#include "drivers/stm32h.h"
+#include "drivers/tm4c.h"
+#include "drivers/tms570.h"
+#include "drivers/w5100.h"
+#include "drivers/w5500.h"
+#include "drivers/xmc.h"
+#include "drivers/xmc7.h"
 
 // Alignment attributes for DMA-capable Ethernet descriptor buffers.
 // Use these on driver RX/TX descriptor arrays where the hardware requires

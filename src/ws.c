@@ -87,7 +87,7 @@ static size_t ws_process(uint8_t *buf, size_t len, struct ws_msg *msg,
       msg->header_len = 10 + mask_len;
     }
   }
-  if (msg->header_len + msg->data_len > len) return 0;
+  if (msg->header_len == 0 || msg->header_len + msg->data_len > len) return 0;
   if (mask_len > 0) {
     uint8_t *p = buf + msg->header_len, *m = p - mask_len;
     for (i = 0; i < msg->data_len; i++) p[i] ^= m[i & 3];
@@ -149,22 +149,19 @@ static bool mg_ws_client_handshake(struct mg_connection *c) {
   if (n < 0) {
     mg_error(c, "not http");  // Some just, not an HTTP request
   } else if (n > 0) {
-    if (n < 15 || memcmp(c->recv.buf + 9, "101", 3) != 0) {
+    struct mg_http_message hm;
+    if (n < 15 || memcmp(c->recv.buf + 9, "101", 3) != 0 ||
+        mg_http_parse((char *) c->recv.buf, c->recv.len, &hm) <= 0) {
       mg_error(c, "ws handshake error");
     } else {
-      struct mg_http_message hm;
-      if (mg_http_parse((char *) c->recv.buf, c->recv.len, &hm)) {
-        c->is_websocket = 1;
-        mg_call(c, MG_EV_WS_OPEN, &hm);
-      } else {
-        mg_error(c, "ws handshake error");
-      }
+      c->is_websocket = 1;
+      mg_call(c, MG_EV_WS_OPEN, &hm);
     }
     mg_iobuf_del(&c->recv, 0, (size_t) n);
   } else {
     return true;  // Request is not yet received, quit event handler
   }
-  return false;  // Continue event handler
+  return !c->is_websocket || c->is_closing;  // Continue event handler unless...
 }
 
 static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
@@ -176,14 +173,16 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
   if (ev == MG_EV_READ) {
     if (c->is_client && !c->is_websocket && mg_ws_client_handshake(c)) return;
 
-    while (ws_process(c->recv.buf + ofs, c->recv.len - ofs, &msg, &msk) > 0) {
+    while (!c->is_closing && !c->is_draining &&
+           ws_process(c->recv.buf + ofs, c->recv.len - ofs, &msg, &msk) > 0) {
       char *s = (char *) c->recv.buf + ofs + msg.header_len;
       struct mg_ws_message m;
       size_t len;
       uint8_t final, op;
-      if (msk == c->is_client) {
-        mg_error(c, c->is_client ? "masked WS server frame"
-                                 : "unmasked WS client frame");
+      if (msk == (bool) c->is_client || (msg.flags & 0x70)) {
+        mg_error(c, (msg.flags & 0x70) ? "invalid WS reserved bits"
+                    : c->is_client     ? "masked WS server frame"
+                                       : "unmasked WS client frame");
         return;
       }
       m.data.buf = s, m.data.len = msg.data_len, m.flags = msg.flags;
@@ -192,6 +191,10 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
       op = msg.flags & 15;
       // MG_VERBOSE ("fin %d op %d len %d [%.*s]", final, op,
       //                       (int) m.data.len, (int) m.data.len, m.data.buf));
+      if (op >= WEBSOCKET_OP_CLOSE && (!final || msg.data_len > 125)) {
+        mg_error(c, "invalid WS control frame");
+        return; 
+      }	 // RFC-6455 5.5: control frames must be final and at most 125 bytes
       if ((op == WEBSOCKET_OP_CONTINUE && ofs == 0) ||
           ((op == WEBSOCKET_OP_TEXT || op == WEBSOCKET_OP_BINARY) &&
            ofs != 0)) {
@@ -222,9 +225,9 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
           c->is_draining = 1;
           break;
         default:
-          // Per RFC6455, close conn when an unknown op is recvd
+          // Per RFC-6455, close conn when an unknown op is recvd
           mg_error(c, "unknown WS op %d", op);
-          break;
+          return;
       }
 
       // Handle fragmented frames: strip header, keep in c->recv

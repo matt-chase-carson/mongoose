@@ -1,6 +1,11 @@
 #include "net_builtin.h"
 #include "bsd.h"
+#include "drivers/usb.h"
+#include "mdash.h"
+#include "ota.h"
+#include "printf.h"
 #include "profile.h"
+#include "tls.h"
 
 #if MG_ENABLE_TCPIP
 #define MG_EPHEMERAL_PORT_BASE 32768
@@ -225,7 +230,7 @@ struct pkt {
 // L2 API
 void mg_l2_init(struct mg_tcpip_if *ifp);
 uint8_t *mg_l2_header(struct mg_tcpip_if *ifp, enum mg_l2proto proto,
-                      uint8_t *src, uint8_t *dst, uint8_t *frame);
+                      uint8_t *src, uint8_t *dst, uint8_t *frame, uint8_t dscp);
 size_t mg_l2_trailer(struct mg_tcpip_if *ifp, size_t len, uint8_t *cur);
 bool mg_l2_rx(struct mg_tcpip_if *ifp, enum mg_l2proto *proto,
               struct mg_str *pay, struct mg_str *raw);
@@ -241,13 +246,15 @@ uint8_t mg_l2_ip6put(enum mg_l2type type, uint8_t *addr, uint8_t *opts);
 #endif
 bool mg_l2_poll(struct mg_tcpip_if *ifp, bool expired_1000ms);
 
-static void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data) {
+void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data) {
 #if 0 && MG_ENABLE_PROFILE
   const char *names[] = {"TCPIP_EV_STATE_CHANGE",  "TCPIP_EV_DHCP_DNS",
                          "TCPIP_EV_DHCP_SNTP",     "TCPIP_EV_ARP",
                          "TCPIP_EV_TIMER_1S",      "TCPIP_EV_WIFI_SCAN_RESULT",
                          "TCPIP_EV_WIFI_SCAN_END", "TCPIP_EV_WIFI_CONNECT_ERR",
                          "TCPIP_EV_DRIVER",        "TCPIP_EV_STATE6_CHANGE",
+                         "TCPIP_EV_PHY_RX",        "TCPIP_EV_PHY_TX",
+                         "TCPIP_EV_PHY_INIT",
                          "TCPIP_EV_USER"};
   if (ev != MG_TCPIP_EV_TIMER_1S && ev < (int) (sizeof(names) / sizeof(names[0]))) {
     MG_PROF_ADD(ifp, names[ev]); // TODO(): call MG_PROF_DUMP() MG_PROF_FREE()
@@ -376,6 +383,7 @@ static const struct mg_addr ip6_allnodes = {
 static const uint8_t locpx[8] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0};
 
 #define MG_IP6MATCH(a, b) (a[0] == b[0] && a[1] == b[1])
+#define MG_IP6UNSPEC(a) (a[0] == 0 && a[1] == 0)
 #endif
 
 static void settmout(struct mg_connection *c, uint8_t type) {
@@ -398,12 +406,12 @@ static size_t driver_output(struct mg_tcpip_if *ifp, size_t len) {
   return n;
 }
 
-// RFC826, ARP assumes Ethernet MAC addresses
+// RFC-826, ARP assumes Ethernet MAC addresses
 void mg_tcpip_arp_request(struct mg_tcpip_if *ifp, uint32_t ip, uint8_t *mac) {
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   struct arp *arp = (struct arp *) mg_l2_header(
       ifp, MG_TCPIP_L2PROTO_ARP, ifp->mac,
-      mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_BCAST, NULL), l2p);
+      mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_BCAST, NULL), l2p, 0);
   memset(arp, 0, sizeof(*arp));
   arp->fmt = mg_htons(1), arp->pro = mg_htons(0x800), arp->hlen = 6,
   arp->plen = 4;
@@ -450,7 +458,7 @@ static struct ip *tx_ip(struct mg_tcpip_if *ifp, uint8_t *l2_dst, uint8_t proto,
   // ifp->tx.buf is 8-bit aligned, keep other headers as pointers, see pkt
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   struct ip *ip = (struct ip *) mg_l2_header(ifp, MG_TCPIP_L2PROTO_IPV4,
-                                             ifp->mac, l2_dst, l2p);
+                                             ifp->mac, l2_dst, l2p, dscp);
   memset(ip, 0, sizeof(*ip));
   ip->ver = 0x45;  // Version 4, header length 5 words
   ip->tos = (uint8_t) (dscp << 2);
@@ -539,7 +547,7 @@ static void tx_dhcp(struct mg_tcpip_if *ifp, uint8_t *l2_dst, uint32_t ip_src,
           sizeof(dhcp));
 }
 
-// RFC-2131 #4.3.6, #4.4.1; RFC-2132 #9.8
+// RFC-2131 4.3.6, 4.4.1; RFC-2132 9.8
 static void tx_dhcp_request_sel(struct mg_tcpip_if *ifp, uint32_t ip_req,
                                 uint32_t ip_srv) {
   uint8_t extra = (uint8_t) ((ifp->enable_req_dns ? 1 : 0) +
@@ -566,7 +574,7 @@ static void tx_dhcp_request_sel(struct mg_tcpip_if *ifp, uint32_t ip_req,
   MG_DEBUG(("DHCP req sent"));
 }
 
-// RFC-2131 #4.3.6, #4.4.5 (renewing: unicast, rebinding: bcast)
+// RFC-2131 4.3.6, 4.4.5 (renewing: unicast, rebinding: bcast)
 static void tx_dhcp_request_re(struct mg_tcpip_if *ifp, uint8_t *l2_dst,
                                uint32_t ip_src, uint32_t ip_dst) {
   uint8_t opts[] = {
@@ -600,8 +608,16 @@ static struct mg_connection *getpeer(struct mg_mgr *mgr, struct pkt *pkt,
     }
 #endif
     if (c->is_udp && pkt->udp && c->loc.port == pkt->udp->dport &&
-        !(c->loc.is_ip6 ^ (pkt->ip6 != NULL)))  // IP or IPv6 to same dest
+        !(c->loc.is_ip6 ^ (pkt->ip6 != NULL))) {  // IP or IPv6 to same dest
+      if (c != mgr->dns4.c && c != mgr->dns6.c) break;  // DNS ? No
+      if (c->rem.port != pkt->udp->sport) continue;  // Yes, verify src/port
+#if MG_ENABLE_IPV6
+      if (c->loc.is_ip6 && MG_IP6MATCH(c->rem.addr.ip6, pkt->ip6->src)) break;
+      if (c->loc.is_ip6) continue;  // Discard
+#endif
+      if (c->rem.addr.ip4 != pkt->ip->src) continue;  // Discard
       break;
+    }
     if (!c->is_udp && pkt->tcp && c->loc.port == pkt->tcp->dport &&
         ((lsn && c->is_listening && !(c->loc.is_ip6 ^ (pkt->ip6 != NULL))) ||
          (!lsn && !c->is_listening && c->rem.port == pkt->tcp->sport &&
@@ -620,14 +636,15 @@ static void l2addr_resolved(struct mg_connection *c);
 static uint8_t *get_return_l2addr(struct mg_tcpip_if *ifp, struct mg_addr *rem,
                                   bool is_udp, struct pkt *pkt);
 
-// RFC826, ARP assumes Ethernet MAC addresses
+// RFC-826, ARP assumes Ethernet MAC addresses
 static void rx_arp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   if (pkt->arp->op == mg_htons(1) && pkt->arp->tpa == ifp->ip) {
     // ARP request. Make a response, then send
     // MG_VERBOSE(("ARP req from %M", mg_print_ip4, &pkt->arp->spa));
     uint8_t *l2p = (uint8_t *) ifp->tx.buf;
-    struct arp *arp = (struct arp *) mg_l2_header(
-        ifp, MG_TCPIP_L2PROTO_ARP, ifp->mac, mg_l2_getaddr(ifp, pkt->l2), l2p);
+    struct arp *arp =
+        (struct arp *) mg_l2_header(ifp, MG_TCPIP_L2PROTO_ARP, ifp->mac,
+                                    mg_l2_getaddr(ifp, pkt->l2), l2p, 0);
     *arp = *pkt->arp;
     arp->op = mg_htons(2);
     memcpy(arp->tha, pkt->arp->sha, sizeof(pkt->arp->tha));
@@ -825,7 +842,7 @@ static struct ip6 *tx_ip6(struct mg_tcpip_if *ifp, uint8_t *l2_dst,
   // ifp->tx.buf is 8-bit aligned, keep other headers as pointers, see pkt
   uint8_t *l2p = (uint8_t *) ifp->tx.buf;
   struct ip6 *ip6 = (struct ip6 *) mg_l2_header(ifp, MG_TCPIP_L2PROTO_IPV6,
-                                                ifp->mac, l2_dst, l2p);
+                                                ifp->mac, l2_dst, l2p, dscp);
   memset(ip6, 0, sizeof(*ip6));
   ip6->ver = (uint8_t) (0x60 | (dscp >> 2));  // Version 6, traffic class
   ip6->label[0] = (uint8_t) (dscp << 6);
@@ -930,9 +947,9 @@ static void rx_ndp_ns(struct mg_tcpip_if *ifp, struct pkt *pkt) {
 // - use solicited node multicast to resolve a l2 address (l2_addr = NULL)
 // - use unicast to verify presence (l2_addr = neighbor l2 address)
 static void tx_ndp_ns(struct mg_tcpip_if *ifp, uint64_t *ip_dst,
-                      uint8_t *l2_addr) {
+                      uint8_t *l2_addr, bool ll) {
+  uint64_t *ip_src = ll ? ifp->ip6ll : ifp->ip6;
   uint8_t payload[4 + 16 + 16];  // NOTE(): 16 --> optional len upto 2 hw addr
-  uint64_t ip_unspec[2] = {0, 0};
   size_t payload_len = 20;
   bool mcast = (l2_addr == NULL);
   uint64_t ip_mcast[2] = {0, 0};
@@ -952,14 +969,12 @@ static void tx_ndp_ns(struct mg_tcpip_if *ifp, uint64_t *ip_dst,
     l2 = mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_MCAST6, &ipd);
   }
   payload_len = 20;
-  // TODO(robertc2000): using only link-local IP addr for now
-  // We might consider to add an option to use either link-local or global IP
-  if (!MG_IP6MATCH(ifp->ip6ll, ip_unspec)) {
+  if (!MG_IP6UNSPEC(ip_src)) {
     payload[20] = 1;  // 4.6.1, source hwaddr; option length in 8-byte units
     payload[21] = mg_l2_ip6put(ifp->l2type, ifp->mac, payload + 22);
     payload_len += 8 * payload[21];
   }
-  tx_icmp6(ifp, l2, ifp->ip6ll, mcast ? ip_mcast : ip_dst, 135, 0, payload,
+  tx_icmp6(ifp, l2, ip_src, mcast ? ip_mcast : ip_dst, 135, 0, payload,
            payload_len);
 }
 
@@ -967,11 +982,10 @@ static void tx_ndp_ns(struct mg_tcpip_if *ifp, uint64_t *ip_dst,
 static void tx_ndp_rs(struct mg_tcpip_if *ifp) {
   uint8_t payload[4 + 16];  // reserved + optional len upto 2 hw addr NOTE()
   size_t payload_len = 4;
-  uint64_t ip_unspec[2] = {0, 0};
 
   memset(payload, 0, sizeof(payload));
 
-  if (!MG_IP6MATCH(ifp->ip6ll, ip_unspec)) {
+  if (!MG_IP6UNSPEC(ifp->ip6ll)) {
     payload[4] = 1;  // 4.6.1, source hwaddr; option length in 8-byte units
     payload[5] = mg_l2_ip6put(ifp->l2type, ifp->mac, payload + 6);
     payload_len += 8 * payload[5];
@@ -1026,13 +1040,13 @@ static void rx_ndp_ra(struct mg_tcpip_if *ifp, struct pkt *pkt) {
 
   if (pkt->pay.len < sizeof(*ra)) return;
   if (ifp->state6 == MG_TCPIP_STATE_UP) {
-    MG_DEBUG(("Received NDP RA"));  // fill gw6 address if RFC 4861 6.1.2
+    MG_DEBUG(("Received NDP RA"));  // fill gw6 address if RFC-4861 6.1.2
     if (memcmp(pkt->ip6->src, locpx, 8) != 0 || pkt->ip6->hops != 255) return;
     // parse options
     while (opt_left >= 2) {
       uint8_t type = opts[0], len = opts[1];
       size_t length = (size_t) len * 8;
-      if (length == 0 || length > opt_left) return;  // RFC 4861 6.1.2
+      if (length == 0 || length > opt_left) return;  // RFC-4861 6.1.2
       if (type == 1 && length >= 8) {
         // Received router's L2 address
         if (!mg_l2_ip6get(ifp->l2type, l2, opts + 2, len)) break;
@@ -1113,7 +1127,7 @@ static void rx_icmp6(struct mg_tcpip_if *ifp, struct pkt *pkt) {
       }
     } break;
     case 134:  // Router Advertisement
-      if (pkt->icmp6->code == 0) rx_ndp_ra(ifp, pkt); // RFC 4861 6.1.2
+      if (pkt->icmp6->code == 0) rx_ndp_ra(ifp, pkt); // RFC-4861 6.1.2
       break;
     case 135:  // Neighbor Solicitation
       rx_ndp_ns(ifp, pkt);
@@ -1140,7 +1154,7 @@ static void onstate6change(struct mg_tcpip_if *ifp) {
                             (struct mg_addr *) &ip6_allnodes),
                 ifp->ip6ll, (uint64_t *) ip6_allnodes.addr.ip6, false,
                 ifp->mac);
-      if (ifp->ip6[0] != 0 && ifp->ip6[1] != 0)
+      if (!MG_IP6UNSPEC(ifp->ip6))
         tx_ndp_na(ifp,  // RFC-9131 4.1
                   mg_l2_mapip(ifp->l2type, MG_TCPIP_L2ADDR_MCAST6,
                               (struct mg_addr *) &ip6_allrouters),
@@ -1155,9 +1169,9 @@ static void onstate6change(struct mg_tcpip_if *ifp) {
       ifp->is_ip6_changed = false;
     }
   } else if (ifp->state6 == MG_TCPIP_STATE_IP) {
-    if ((ifp->gw6[0] != 0 || ifp->gw6[1] != 0) &&
+    if (!MG_IP6UNSPEC(ifp->gw6) &&
         (ifp->l2type != MG_TCPIP_L2_PPP && ifp->l2type != MG_TCPIP_L2_PPPoE))
-      tx_ndp_ns(ifp, ifp->gw6, NULL);  // unsolicited GW hwaddr resolution
+      tx_ndp_ns(ifp, ifp->gw6, NULL, true);  // unsolicited GW hwaddr resolution
   } else if (ifp->state6 == MG_TCPIP_STATE_UP) {
     MG_INFO(("IP: %M", mg_print_ip6, &ifp->ip6ll));
   }
@@ -1227,26 +1241,38 @@ static void proto_error(struct mg_connection *c, bool r, const char *f, ...) {
 static bool rx_udp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   struct mg_connection *c = getpeer(ifp->mgr, pkt, true);
   struct connstate *s;
+  struct mg_addr rem;
   uint8_t *l2addr;
   if (c == NULL) return false;  // No UDP listener on this port
+  // BSD socket has an unread datagram: drop this one to keep boundaries
+  if (c->is_bsd && c->recv.len > 0) return true;
+  if (c->is_bsd && !c->is_client && c->send.len > 0) return true;
   s = (struct connstate *) (c + 1);
-  c->rem.port = pkt->udp->sport;
 #if MG_ENABLE_IPV6
   if (c->loc.is_ip6) {  // matching of v4/v6 to dest is done bt getpeer()
     if (!udp6csum_ok(pkt->ip6, pkt->udp)) return false;
-    c->rem.addr.ip6[0] = pkt->ip6->src[0],
-    c->rem.addr.ip6[1] = pkt->ip6->src[1], c->rem.is_ip6 = true;
+    if (c->is_bsd && c->is_client &&
+        (c->rem.port != pkt->udp->sport ||
+         !MG_IP6MATCH(c->rem.addr.ip6, pkt->ip6->src)))
+      return true;
+    rem.addr.ip6[0] = pkt->ip6->src[0],
+    rem.addr.ip6[1] = pkt->ip6->src[1], rem.is_ip6 = true;
   } else
 #endif
   {
     if (!udpcsum_ok(pkt->ip, pkt->udp)) return false;
-    c->rem.addr.ip4 = pkt->ip->src;
+    if (c->is_bsd && c->is_client &&
+        (c->rem.port != pkt->udp->sport || c->rem.addr.ip4 != pkt->ip->src))
+      return true;
+    rem.addr.ip4 = pkt->ip->src, rem.is_ip6 = false;
   }
-  if ((l2addr = get_return_l2addr(ifp, &c->rem, true, pkt)) == NULL)
+  rem.port = pkt->udp->sport;
+  c->rem = rem;
+  if ((l2addr = get_return_l2addr(ifp, &rem, true, pkt)) == NULL)
     return false;  // safety net for lousy networks
   memcpy(s->mac, l2addr, sizeof(s->mac));
   if (c->recv.len >= MG_MAX_RECV_SIZE) {
-    proto_error(c, false, "max_recv_buf_size reached");
+    proto_error(c, false, "MG_MAX_RECV_SIZE");
   } else if (c->recv.size - c->recv.len < pkt->pay.len &&
              !mg_iobuf_resize(&c->recv, c->recv.len + pkt->pay.len)) {
     proto_error(c, false, "oom");
@@ -1358,13 +1384,14 @@ static struct mg_connection *accept_conn(struct mg_connection *lsn,
                                          struct pkt *pkt, uint16_t mss) {
   struct connstate *s;
   uint8_t *l2addr;
+  struct mg_tcpip_if *ifp = lsn->mgr->ifp;
   struct mg_connection *c = mg_alloc_conn(lsn->mgr);
   if (c == NULL) {
     MG_ERROR(("OOM"));
     return NULL;
   }
   s = (struct connstate *) (c + 1);
-  s->retransmit = lsn->mgr->ifp->enable_tcp_retransmit;
+  s->retransmit = ifp->enable_tcp_retransmit;
   s->txq.align = MG_TCPIP_TXQ_ALIGN;
   s->dmss = mss;  // from options in client SYN
   s->seq = mg_ntohl(pkt->tcp->ack), s->ack = mg_ntohl(pkt->tcp->seq);
@@ -1373,19 +1400,21 @@ static struct mg_connection *accept_conn(struct mg_connection *lsn,
   if (lsn->loc.is_ip6) {
     c->rem.addr.ip6[0] = pkt->ip6->src[0],
     c->rem.addr.ip6[1] = pkt->ip6->src[1], c->rem.is_ip6 = true;
-    c->loc.addr.ip6[0] = c->mgr->ifp->ip6[0],
-    c->loc.addr.ip6[1] = c->mgr->ifp->ip6[1], c->loc.is_ip6 = true;
-    // TODO(): compare lsn to link-local, or rem as link-local: use ll instead
+    if (pkt->ip6->dst[0] == ifp->ip6ll[0]) {  // link-local prefix
+      c->loc.addr.ip6[0] = ifp->ip6ll[0], c->loc.addr.ip6[1] = ifp->ip6ll[1];
+    } else {
+      c->loc.addr.ip6[0] = ifp->ip6[0], c->loc.addr.ip6[1] = ifp->ip6[1];
+    }
+    c->loc.is_ip6 = true;
   } else
 #endif
   {
     c->rem.addr.ip4 = pkt->ip->src;
-    c->loc.addr.ip4 = c->mgr->ifp->ip;
+    c->loc.addr.ip4 = ifp->ip;
   }
   c->rem.port = pkt->tcp->sport;
   c->loc.port = lsn->loc.port;
-  if ((l2addr = get_return_l2addr(lsn->mgr->ifp, &c->rem, false, pkt)) ==
-      NULL) {
+  if ((l2addr = get_return_l2addr(ifp, &c->rem, false, pkt)) == NULL) {
     mg_free(c);   // safety net for lousy networks, not actually needed
     return NULL;  // as path has already been checked at SYN (sending SYN+ACK)
   }
@@ -1443,10 +1472,14 @@ static bool udp_send(struct mg_connection *c, const void *buf, size_t len) {
   struct mg_addr ips;
   memset(&ips, 0, sizeof(ips));
 #if MG_ENABLE_IPV6
-  if (c->loc.is_ip6) {
-    ips.addr.ip6[0] = ifp->ip6[0], ips.addr.ip6[1] = ifp->ip6[1],
+  if (c->loc.is_ip6) {  // At [::] infer link-local from peer
+    if (MG_IP6UNSPEC(c->loc.addr.ip6) ? c->rem.addr.ip6[0] == ifp->ip6ll[0]
+                                      : c->loc.addr.ip6[0] == ifp->ip6ll[0]) {
+      ips.addr.ip6[0] = ifp->ip6ll[0], ips.addr.ip6[1] = ifp->ip6ll[1];
+    } else {
+      ips.addr.ip6[0] = ifp->ip6[0], ips.addr.ip6[1] = ifp->ip6[1];
+    }
     ips.is_ip6 = true;
-    // TODO(): detect link-local (c->rem) and use it
   } else
 #endif
   {
@@ -1519,10 +1552,11 @@ long mg_io_send(struct mg_connection *c, const void *buf, size_t len) {
 }
 
 static void handle_tls_recv(struct mg_connection *c) {
-  size_t avail = mg_tls_pending(c);  // will change after mg_tls_recv()
-  size_t min = avail > MG_MAX_RECV_SIZE ? MG_MAX_RECV_SIZE : avail;
+  size_t av = mg_tls_pending(c);  // avail data, changes after mg_tls_recv()
   struct mg_iobuf *io = &c->recv;  // allocated on first avail > 0
-  if (io->size - io->len < min && !mg_iobuf_resize(io, io->len + min)) {
+  if (io->len >= MG_MAX_RECV_SIZE || av > MG_MAX_RECV_SIZE - io->len) {
+    proto_error(c, true, "MG_MAX_RECV_SIZE");
+  } else if (io->size - io->len < av && !mg_iobuf_resize(io, io->len + av)) {
     proto_error(c, true, "oom");
   } else {
     // Decrypt data directly into c->recv. If io->buf = NULL or
@@ -1653,7 +1687,10 @@ static void read_conn(struct mg_connection *c, struct pkt *pkt) {
       s->twclosure = true;
   }
   if (pkt->pay.len == 0) return;
-  if (!c->is_closing && io->size - io->len < pkt->pay.len &&
+  if (io->len >= MG_MAX_RECV_SIZE) {
+    proto_error(c, true, "MG_MAX_RECV_SIZE");
+    return;  // drop it
+  } else if (!c->is_closing && io->size - io->len < pkt->pay.len &&
       !mg_iobuf_resize(io, io->len + pkt->pay.len)) {
     proto_error(c, true, "oom");
     return;  // drop it
@@ -1794,8 +1831,9 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
     mg_call(c, MG_EV_CONNECT, NULL);  // Let user know
     if (c->is_tls_hs) mg_tls_handshake(c);
     if (!c->is_tls_hs) c->is_tls = 0;  // user did not call mg_tls_init()
-  } else if (c != NULL && c->is_connecting && pkt->tcp->flags != TH_ACK) {
-    proto_error(c, false, "connection refused");
+  } else if (c != NULL && c->is_connecting) {
+    if (pkt->tcp->flags == (TH_RST | TH_ACK))  // ignore everything else
+      proto_error(c, false, "connection refused");
   } else if (c != NULL && pkt->tcp->flags & TH_RST) {
     uint32_t seqno = mg_ntohl(pkt->tcp->seq);
     if (seqno >= s->ack && seqno < (s->ack + MG_TCPIP_WIN))  // RFC-9293 3.5.3
@@ -1863,6 +1901,15 @@ static void rx_tcp(struct mg_tcpip_if *ifp, struct pkt *pkt) {
     }  // else  silently discard
 }
 
+static void rx_tcp_frag(struct mg_tcpip_if *ifp, struct pkt *pkt) {
+  struct mg_connection *c = getpeer(ifp->mgr, pkt, false);
+  struct connstate *s;
+  if (c == NULL || c->is_connecting) return;
+  s = (struct connstate *) (c + 1);
+  if (mg_ntohl(pkt->tcp->seq) == s->ack)
+    proto_error(c, false, "Received fragmented datagram");
+}
+
 static void rx_ip(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   uint8_t ihl;
   uint16_t frag, len;
@@ -1879,15 +1926,11 @@ static void rx_ip(struct mg_tcpip_if *ifp, struct pkt *pkt) {
   if (!ipcsum_ok(pkt->ip)) return;
   frag = mg_ntohs(pkt->ip->frag);
   if (frag & IP_FRAG_OFFSET_MSK) {  // Non-first fragment: ignore
-  } else if (frag & IP_MORE_FRAGS_MSK) {  // First fragment: find and close
-    if (pkt->ip->proto == 17 && pkt->pay.len >= sizeof(*pkt->udp))
-      pkt->udp = (struct udp *) pkt->pay.buf;
-    if (pkt->ip->proto == 6 && pkt->pay.len >= sizeof(*pkt->tcp))
+  } else if (frag & IP_MORE_FRAGS_MSK) {  // First fragment:
+    if (pkt->ip->proto == 6 && pkt->pay.len >= sizeof(*pkt->tcp)) {  // TCP:
       pkt->tcp = (struct tcp *) pkt->pay.buf;
-    if (pkt->udp || pkt->tcp) {
-      struct mg_connection *c = getpeer(ifp->mgr, pkt, false);
-      if (c) proto_error(c, false, "Received fragmented packet");
-    }  // else ignore                                      // else ignore
+      rx_tcp_frag(ifp, pkt);  // find peer and close if TCP is valid
+    } // else ignore
   } else if (pkt->ip->proto == 1) {
     pkt->icmp = (struct icmp *) (pkt->pay.buf);
     if (pkt->pay.len < sizeof(*pkt->icmp)) return;
@@ -1905,12 +1948,12 @@ static void rx_ip(struct mg_tcpip_if *ifp, struct pkt *pkt) {
                 mg_ntohs(pkt->udp->sport), mg_print_ip4, &pkt->ip->dst,
                 mg_ntohs(pkt->udp->dport), (int) pkt->pay.len));
     if (ifp->enable_dhcp_client && pkt->udp->dport == mg_htons(68) &&
-        len >= offsetof(struct dhcp, options)) {
+        pkt->pay.len >= offsetof(struct dhcp, options)) {
       pkt->dhcp = (struct dhcp *) (pkt->udp + 1);
       mkpay(pkt, &pkt->dhcp->options);
       rx_dhcp_client(ifp, pkt);
     } else if (ifp->enable_dhcp_server && pkt->udp->dport == mg_htons(67) &&
-               len >= offsetof(struct dhcp, options)) {
+               pkt->pay.len >= offsetof(struct dhcp, options)) {
       pkt->dhcp = (struct dhcp *) (pkt->udp + 1);
       mkpay(pkt, &pkt->dhcp->options);
       rx_dhcp_server(ifp, pkt);
@@ -1967,13 +2010,9 @@ static void rx_ip6(struct mg_tcpip_if *ifp, struct pkt *pkt) {
         if ((uint32_t) len + 8 > plen) return;    // Truncated (frag hdr = 8)
         if ((nhdr[2] | (nhdr[3] & 0xf8)) == 0) {  // First fragment
           size_t tlen = (size_t)(plen - len - 8);
-          if (nhdr[0] == 17 && tlen >= sizeof(*pkt->udp))
-            pkt->udp = (struct udp *) (nhdr + 8);
-          if (nhdr[0] == 6 && tlen >= sizeof(*pkt->tcp))
+          if (nhdr[0] == 6 && tlen >= sizeof(*pkt->tcp)) {  // TCP:
             pkt->tcp = (struct tcp *) (nhdr + 8);
-          if (pkt->udp || pkt->tcp) {
-            struct mg_connection *c = getpeer(ifp->mgr, pkt, false);
-            if (c) proto_error(c, false, "Received fragmented packet");
+            rx_tcp_frag(ifp, pkt);  // find peer and close if TCP is valid
           }  // else ignore
         }  // else ignore
         return;
@@ -2115,14 +2154,14 @@ static void mg_ip6_link(struct mg_tcpip_if *ifp, bool drv_up, bool l2_up) {
   bool cur_drv = (ifp->state6 != MG_TCPIP_STATE_DOWN);
   bool cur_l2 = (ifp->state6 >= MG_TCPIP_STATE_UP);
   if (drv_up != cur_drv || l2_up != cur_l2) {  // link/L2 state has changed
-    if (ifp->l2type == MG_TCPIP_L2_ETH && l2_up && ifp->ip6ll[0] == 0 &&
-        ifp->ip6ll[1] == 0) {  // gen ll address
+    if (ifp->l2type == MG_TCPIP_L2_ETH && l2_up &&
+        MG_IP6UNSPEC(ifp->ip6ll)) {  // gen ll address
       mg_l2_genip6(ifp->l2type, ifp->ip6ll, 64, ifp->mac);
       memcpy(ifp->ip6ll, locpx, 8);  // RFC-4291 2.5.6; RFC-2464 5
     }  // just got our link local address if we didn't have one.
     // If static configuration is used, global addresses,
     // prefix length, and gw are already filled at this point.
-    if (ifp->ip6[0] == 0 && ifp->ip6[1] == 0) ifp->enable_slaac = true;
+    if (MG_IP6UNSPEC(ifp->ip6)) ifp->enable_slaac = true;
     if (!l2_up && ifp->enable_slaac) ifp->ip6[0] = ifp->ip6[1] = 0;
     ifp->state6 = !drv_up  ? MG_TCPIP_STATE_DOWN
                   : !l2_up ? MG_TCPIP_STATE_LINK_UP
@@ -2183,8 +2222,8 @@ static void mg_tcpip_poll(struct mg_tcpip_if *ifp, uint64_t now) {
     onstate6change(ifp);
   }
   if (expired_1000ms && ifp->state6 == MG_TCPIP_STATE_READY && !ifp->gw6_ready &&
-      (ifp->gw6[0] != 0 || ifp->gw6[1] != 0))
-    tx_ndp_ns(ifp, ifp->gw6, NULL);  // retry GW hwaddr resolution
+      !MG_IP6UNSPEC(ifp->gw6))
+    tx_ndp_ns(ifp, ifp->gw6, NULL, true);  // retry GW hwaddr resolution
 #endif
 
   {  // poll driver and let L2 do its work, if any
@@ -2357,20 +2396,24 @@ void mg_connect_resolved(struct mg_connection *c) {
   s->retransmit = ifp->enable_tcp_retransmit;
   s->txq.align = MG_TCPIP_TXQ_ALIGN;
   c->is_resolving = 0;
-  if (ifp->eport < MG_EPHEMERAL_PORT_BASE) ifp->eport = MG_EPHEMERAL_PORT_BASE;
-  c->loc.port = mg_htons(ifp->eport++);
+  if (c->loc.port == 0) {
+    if (ifp->eport < MG_EPHEMERAL_PORT_BASE)
+      ifp->eport = MG_EPHEMERAL_PORT_BASE;
+    c->loc.port = mg_htons(ifp->eport++);
+  }  // otherwise retain an existing bound port
 #if MG_ENABLE_IPV6
   if (c->rem.is_ip6) {
-    if (c->rem.addr.ip6[0] == ifp->ip6ll[0]) {  // same local LAN, use ll
+    bool any = MG_IP6UNSPEC(c->loc.addr.ip6);
+    if (any && c->rem.addr.ip6[0] == ifp->ip6ll[0]) {  // same local LAN, use ll
       c->loc.addr.ip6[0] = ifp->ip6ll[0], c->loc.addr.ip6[1] = ifp->ip6ll[1];
-    } else {  // use global address
+    } else if (any) {  // Use global address
       c->loc.addr.ip6[0] = ifp->ip6[0], c->loc.addr.ip6[1] = ifp->ip6[1];
-    }
+    }  // otherwise retain an existing bound address
     c->loc.is_ip6 = true;
   } else
 #endif
   {
-    c->loc.addr.ip4 = ifp->ip;
+    if (c->loc.addr.ip4 == 0) c->loc.addr.ip4 = ifp->ip;
   }
   MG_DEBUG(("%lu %M -> %M", c->id, mg_print_ip_port, &c->loc, mg_print_ip_port,
             &c->rem));
@@ -2387,7 +2430,8 @@ void mg_connect_resolved(struct mg_connection *c) {
             && !MG_IP6MATCH(c->rem.addr.ip6, ifp->gw6))) {  // and not gw
       // If we're in the same LAN, fire a Neighbor Solicitation
       MG_DEBUG(("%lu NS lookup...", c->id));
-      tx_ndp_ns(ifp, c->rem.addr.ip6, NULL);  // RFC-4861 4.3, requesting
+      tx_ndp_ns(ifp, c->rem.addr.ip6, NULL,
+                c->loc.addr.ip6[0] == ifp->ip6ll[0]);  // RFC-4861 4.3, request
       settmout(c, MIP_TTYPE_ARP);
       c->is_arplooking = 1;
     } else if (ifp->gw6_ready) {
@@ -2401,7 +2445,7 @@ void mg_connect_resolved(struct mg_connection *c) {
     uint32_t rem_ip = c->rem.addr.ip4;
     if (ifp->ip && MG_IPISLOCAL(ifp, rem_ip) &&
         rem_ip != ifp->gw) {  // skip if gw (onstatechange -> ARP)
-      // If we're in the same LAN, fire an ARP lookup.
+      // We're in the same LAN, fire an ARP lookup.
       MG_DEBUG(("%lu ARP lookup...", c->id));
       mg_tcpip_arp_request(ifp, rem_ip, NULL);
       settmout(c, MIP_TTYPE_ARP);
@@ -2460,14 +2504,14 @@ void mg_mgr_poll(struct mg_mgr *mgr, int ms) {
                 c->is_connecting ? 'C' : 'c', c->is_tls_hs ? 'H' : 'h',
                 c->is_resolving ? 'R' : 'r', c->is_closing ? 'C' : 'c',
                 s->is_closing ? 'F' : 'f', mg_tls_pending(c), c->rtls.len));
-    if (!c->is_closing) {
-      // order is important, TLS conn close with > 1 record in buffer (below)
-      if (is_tls && (c->rtls.len > 0 || mg_tls_pending(c) > 0))
+    // order is important, TLS conn close with > 1 record in buffer (below)
+    if (is_tls && !s->is_closing && (c->rtls.len > 0 || mg_tls_pending(c) > 0))
       c->is_tls_hs ? mg_tls_handshake(c) : handle_tls_recv(c);
+    if (!c->is_closing) {
       if (can_write(c)) write_conn(c);
       if (is_tls && c->send.len == 0) flush = mg_tls_flush(c);
     }
-    if (flush == MG_IO_ERR) proto_error(c, false, "tx err"); // should RST but
+    if (flush == MG_IO_ERR) proto_error(c, false, "tx err");  // should RST but
     if (c->is_draining && c->send.len == 0 &&
         (c->is_udp ||
          (flush == 0 && s->txq.len == 0 && s->ttype != MIP_TTYPE_FIN)))
@@ -2526,7 +2570,7 @@ bool mg_send(struct mg_connection *c, const void *buf, size_t len) {
   return res;
 }
 
-uint8_t mcast_addr[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb};
+const uint8_t mcast_addr[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb};
 void mg_multicast_add(struct mg_connection *c, char *ip) {
   (void) ip;  // ip4/6_mcastmac(mcast_mac, &ip); ipv6 param
   // TODO(): actual IP -> MAC; check database, update

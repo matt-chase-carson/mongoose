@@ -1,8 +1,16 @@
 #include "flash.h"
 #include "log.h"
 #include "ota.h"
+#include "util.h"
 
 #if MG_OTA == MG_OTA_MCXW71
+
+#define MG_MCXW71_MCM_CPCR2 0xe0080034U  // Core Platform Control 2
+#if defined(__ARM_FEATURE_CMSE) && (__ARM_FEATURE_CMSE & 2)
+#define MG_MCXW71_FMU ((void *) 0x50020000U)
+#else
+#define MG_MCXW71_FMU ((void *) 0x40020000U)
+#endif
 
 // MCXW71SRM, section 11.2: ROM flash API, 8 KB sectors, 16-byte phrases,
 // 128-byte pages. Only the CM33 application flash is used; RF flash and IFR
@@ -33,11 +41,14 @@ static struct mg_mcxw71_flash_config s_mcxw71_config;
 static size_t s_mcxw71_size, s_mcxw71_received, s_mcxw71_pending;
 static uint32_t s_mcxw71_buf[4];
 static bool s_mcxw71_failed;
+static bool s_flash_irq_disabled;
 
 static bool mg_mcxw71_write(void *, const void *, size_t);
 static bool mg_mcxw71_swap(void);
+static bool mg_mcxw71_init(struct mg_flash *);
 static struct mg_flash s_mg_flash_mcxw71 = {
-    (void *) 0, 0x100000, 8192, 16, mg_mcxw71_write, mg_mcxw71_swap};
+    (void *) 0,        0x100000,        8192,           16,
+    mg_flash_read_xip, mg_mcxw71_write, mg_mcxw71_swap, mg_mcxw71_init};
 struct mg_flash *mg_flash = &s_mg_flash_mcxw71;
 
 // Everything called while flash is busy, or after the application has been
@@ -45,13 +56,12 @@ struct mg_flash *mg_flash = &s_mg_flash_mcxw71;
 MG_IRAM static bool mg_mcxw71_write(void *addr, const void *buf, size_t len) {
   uintptr_t dst = (uintptr_t) addr;
   const volatile uint8_t *src = (const volatile uint8_t *) buf;
-  uint32_t irq, status = 0;
+  uint32_t status = 0;
   if (dst >= s_mg_flash_mcxw71.size || len > s_mg_flash_mcxw71.size - dst ||
       (dst % 16) != 0 || (len % 16) != 0)
     return false;
 
-  irq = __get_PRIMASK();
-  __disable_irq();
+  MG_ARM_DISABLE_IRQ();
   while (len > 0 && status == 0) {
     uint32_t words[32];  // ROM needs a word-aligned source in RAM
     volatile uint8_t *p = (volatile uint8_t *) words;
@@ -60,28 +70,27 @@ MG_IRAM static bool mg_mcxw71_write(void *addr, const void *buf, size_t len) {
 
     // Match the MCUXpresso ROM wrappers' cache maintenance. Interrupts stay
     // masked until the flash command completes and stale cache data is gone.
-    MCM->CPCR2 |= MCM_CPCR2_CCBC_MASK;
-    __DSB();
-    __ISB();
+    MG_REG(MG_MCXW71_MCM_CPCR2) |= 1U;  // CCBC: clear code bus cache
+    MG_DSB();
     if ((dst % 8192) == 0) {
       status = MG_MCXW71_FLASH_API->erase(
-          &s_mcxw71_config, FMU0, (uint32_t) dst, 8192, MG_MCXW71_ERASE_KEY);
+          &s_mcxw71_config, MG_MCXW71_FMU, (uint32_t) dst, 8192,
+          MG_MCXW71_ERASE_KEY);
     }
     if (status == 0) {
       if (n == 128) {
-        status = MG_MCXW71_FLASH_API->page(&s_mcxw71_config, FMU0,
+        status = MG_MCXW71_FLASH_API->page(&s_mcxw71_config, MG_MCXW71_FMU,
                                            (uint32_t) dst, words, 128);
       } else {
-        status = MG_MCXW71_FLASH_API->phrase(&s_mcxw71_config, FMU0,
+        status = MG_MCXW71_FLASH_API->phrase(&s_mcxw71_config, MG_MCXW71_FMU,
                                              (uint32_t) dst, words, 16);
       }
     }
-    MCM->CPCR2 |= MCM_CPCR2_CCBC_MASK;
-    __DSB();
-    __ISB();
+    MG_REG(MG_MCXW71_MCM_CPCR2) |= 1U;  // CCBC: clear code bus cache
+    MG_DSB();
     dst += n, src += n, len -= n;
   }
-  __set_PRIMASK(irq);
+  if (!s_flash_irq_disabled) MG_ARM_ENABLE_IRQ();
   return status == 0;
 }
 
@@ -93,33 +102,29 @@ static bool mg_mcxw71_swap(void) {
 
 MG_IRAM static void mg_mcxw71_apply(size_t size) {
   size_t ofs, half = s_mg_flash_mcxw71.size / 2;
-  __disable_irq();
-  SysTick->CTRL = 0;
-  for (ofs = 0; ofs < size; ofs += 8192) {
-    if (!mg_mcxw71_write((void *) (uintptr_t) ofs,
-                         (const void *) (uintptr_t) (half + ofs), 8192)) {
-      // The application may already be erased. Stay in RAM for debugger
-      // recovery rather than return to partially overwritten flash.
-      for (;;) __NOP();
-    }
-  }
-  __DSB();
-  SCB->AIRCR = 0x05fa0004U;
-  __DSB();
-  for (;;) __NOP();
+  s_flash_irq_disabled = true;
+  MG_ARM_DISABLE_IRQ();
+  for (ofs = 0; ofs < size; ofs += 8192)
+    mg_mcxw71_write((char *) ofs, (char *) (half + ofs), 8192);
+  *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004; // SCB->AIRCR
 }
 
-bool mg_ota_begin(size_t new_firmware_size) {
-  uint32_t status;
-  if (s_mcxw71_size != 0 || new_firmware_size == 0) return false;
-  status = MG_MCXW71_FLASH_API->init(&s_mcxw71_config);
+// Initialises the ROM flash API and fills the flash size
+static bool mg_mcxw71_init(struct mg_flash *flash) {
+  uint32_t status = MG_MCXW71_FLASH_API->init(&s_mcxw71_config);
   if (status != 0 || s_mcxw71_config.mem[0].base != 0 ||
       s_mcxw71_config.mem[0].size < 16384 ||
       (s_mcxw71_config.mem[0].size % 16384) != 0) {
     MG_ERROR(("Flash init failed: %lu", (unsigned long) status));
     return false;
   }
-  s_mg_flash_mcxw71.size = s_mcxw71_config.mem[0].size;
+  flash->size = s_mcxw71_config.mem[0].size;
+  return true;
+}
+
+bool mg_ota_begin(size_t new_firmware_size) {
+  if (s_mcxw71_size != 0 || new_firmware_size == 0) return false;
+  if (!mg_mcxw71_init(&s_mg_flash_mcxw71)) return false;
   if (!mg_ota_flash_begin(new_firmware_size, &s_mg_flash_mcxw71)) return false;
   s_mcxw71_size = new_firmware_size;
   s_mcxw71_received = s_mcxw71_pending = 0;

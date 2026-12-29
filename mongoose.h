@@ -93,6 +93,8 @@ extern "C" {
 
 
 
+
+
 #if MG_ARCH == MG_ARCH_ARMCGT
 
 #include <ctype.h>
@@ -113,7 +115,9 @@ extern "C" {
 
 
 #if MG_ARCH == MG_ARCH_ARMGCC
+#ifndef _POSIX_TIMERS  // Some newlib builds, e.g. Espressif's, define it
 #define _POSIX_TIMERS
+#endif
 
 #include <ctype.h>
 #if !defined(MG_ENABLE_LWIP) || !MG_ENABLE_LWIP
@@ -121,6 +125,7 @@ extern "C" {
 #endif
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,15 +194,17 @@ extern "C" {
 #define MG_TLS MG_TLS_BUILTIN
 #endif
 
-#if !defined(MG_OTA) && defined(STM32F1) || defined(STM32F2) || \
-    defined(STM32F4) || defined(STM32F7)
+#ifndef MG_OTA  // Pick OTA for the STM32 family, unless set by the user
+#if defined(STM32F1) || defined(STM32F2) || defined(STM32F4) || \
+    defined(STM32F7)
 #define MG_OTA MG_OTA_STM32F
-#elif !defined(MG_OTA) && defined(STM32H5)
+#elif defined(STM32H5)
 #define MG_OTA MG_OTA_STM32H5
-#elif !defined(MG_OTA) && defined(STM32H7)
+#elif defined(STM32H7)
 #define MG_OTA MG_OTA_STM32H7
-#elif !defined(MG_OTA) && defined(STM32C5)
+#elif defined(STM32C5)
 #define MG_OTA MG_OTA_STM32C5
+#endif
 #endif
 
 // use HAL-defined execute-in-ram section
@@ -252,15 +259,15 @@ extern "C" {
 #include <sys/types.h>
 #include <time.h>
 
-#include <esp_ota_ops.h>   // Use angle brackets to avoid
-#include <esp_timer.h>     // amalgamation ditching them
-#include <esp_system.h>
-#include <esp_mac.h>
-#include <esp_idf_version.h>
+#include "esp_idf_version.h"  // keep this include
+#include "esp_mac.h"          // keep this include
+#include "esp_ota_ops.h"      // keep this include
+#include "esp_system.h"       // keep this include
+#include "esp_timer.h"        // keep this include
 #if MG_ENABLE_HEALTH
-#include <esp_memory_utils.h>
-#include <esp_core_dump.h>
-#include <esp_partition.h>
+#include "esp_core_dump.h"     // keep this include
+#include "esp_memory_utils.h"  // keep this include
+#include "esp_partition.h"     // keep this include
 #endif
 
 #define MG_PATH_MAX 128
@@ -513,22 +520,23 @@ extern "C" {
 #include <string.h>
 #include <time.h>
 
-#include <pico/stdlib.h>
+#include <hardware/structs/usb.h>
 #include <pico/rand.h>
+#include <pico/stdlib.h>
 #include <pico/unique_id.h>
 int mkdir(const char *, mode_t);
 
 #if MG_OTA == MG_OTA_PICOSDK
 #include <hardware/flash.h>
-#include <hardware/watchdog.h>
 #include <hardware/structs/watchdog.h>
+#include <hardware/watchdog.h>
 #include <pico/bootrom.h>
 
 #ifndef MG_OTA_WATCHDOG_MS
 #if PICO_RP2040
-#define MG_OTA_WATCHDOG_MS 8000U // max delay on RP2040 is 8.3 seconds
+#define MG_OTA_WATCHDOG_MS 8000U  // max delay on RP2040 is 8.3 seconds
 #else
-#define MG_OTA_WATCHDOG_MS 10000U // max delay on RP2350 is 16 seconds
+#define MG_OTA_WATCHDOG_MS 10000U  // max delay on RP2350 is 16 seconds
 #endif
 #endif
 
@@ -545,17 +553,17 @@ int mkdir(const char *, mode_t);
   (watchdog_hw->scratch[0] = (uint32_t) (v), (uint32_t) watchdog_hw->scratch[0])
 
 #if PICO_RP2040
-#define MG_OTA_ROLLBACK()                                      \
-  do {                                                         \
-    mg_flash->swap_fn();                                       \
-    *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004;         \
+#define MG_OTA_ROLLBACK()                               \
+  do {                                                  \
+    mg_flash->swap_fn();                                \
+    *(volatile unsigned long *) 0xe000ed0c = 0x5fa0004; \
   } while (0)
 #else
-#define MG_OTA_ROLLBACK()                                      \
-  do {                                                         \
-    mg_flash->swap_fn();                                       \
-    ((rom_reboot_fn) rom_func_lookup(ROM_FUNC_REBOOT))(         \
-        BOOT_TYPE_NORMAL | 0x100, 1, 0, 0);                    \
+#define MG_OTA_ROLLBACK()                               \
+  do {                                                  \
+    mg_flash->swap_fn();                                \
+    ((rom_reboot_fn) rom_func_lookup(ROM_FUNC_REBOOT))( \
+        BOOT_TYPE_NORMAL | 0x100, 1, 0, 0);             \
   } while (0)
 #endif
 #endif
@@ -1224,6 +1232,10 @@ struct timeval {
 #define MG_ENABLE_CUSTOM_MILLIS 0
 #endif
 
+#ifndef MG_ENABLE_CUSTOM_MICROS
+#define MG_ENABLE_CUSTOM_MICROS 0
+#endif
+
 #ifndef MG_ENABLE_ASSERT
 #define MG_ENABLE_ASSERT 0
 #endif
@@ -1307,6 +1319,26 @@ struct timeval {
 
 #ifndef MG_ENABLE_TCPIP_TCPRTX
 #define MG_ENABLE_TCPIP_TCPRTX 0  // TCP retransmission queue
+#endif
+
+#ifndef MG_ENABLE_DRIVER_USB_RP
+#define MG_ENABLE_DRIVER_USB_RP 0  // USB device, RP2040 / RP2350
+#endif
+
+#ifndef MG_ENABLE_DRIVER_USB_NRF52
+#define MG_ENABLE_DRIVER_USB_NRF52 0  // USB device, nRF52840
+#endif
+
+#ifndef MG_ENABLE_DRIVER_USB_DWC2
+#define MG_ENABLE_DRIVER_USB_DWC2 0  // USB device, Synopsys DWC2: STM32 OTG
+#endif
+
+#ifndef MG_ENABLE_USB_ETHERNET
+#define MG_ENABLE_USB_ETHERNET 0  // USB driver: CDC-NCM Ethernet interface
+#endif
+
+#ifndef MG_ENABLE_USB_SERIAL
+#define MG_ENABLE_USB_SERIAL 0  // USB driver: CDC-ACM serial log console
 #endif
 
 #ifndef MG_TCPIP_DHCPNAME_SIZE
@@ -1514,6 +1546,8 @@ struct mg_str mg_strdup(const struct mg_str s);
 //   caps=NULL when captures are not needed. The caps array size should be
 //   at least the number of wildcards in a pattern plus one. The last cap
 //   is initialised to an empty string.
+//   Matching backtracks only to the most recent * or #. Patterns that require
+//   extending an earlier wildcard after a later one fails may not match.
 //   Attention: the pattern must consume the whole str in order to match.
 bool mg_match(struct mg_str str, struct mg_str pattern, struct mg_str *caps);
 
@@ -1776,6 +1810,33 @@ void mg_log_set_fn(mg_pfn_t fn, void *param);
 
 
 
+// Return microseconds since boot. Never goes backwards.
+// To define your own implementation, set MG_ENABLE_CUSTOM_MICROS=1
+uint64_t mg_micros(void);
+
+// Return milliseconds since boot. Never goes backwards. Calls mg_micros().
+// To define your own implementation, set MG_ENABLE_CUSTOM_MILLIS=1
+// Deprecated: use mg_micros() instead.
+uint64_t mg_millis(void);
+
+// Checks whether a periodic deadline has expired.
+//
+// Returns:
+//   True when the timer has fired; false otherwise.
+// Example:
+//   uint64_t timer = 0;
+//   if (mg_timer_expired(&timer, 1000, mg_millis())) {
+//     MG_INFO(("every second"));
+//   }
+// Full examples:
+//   tutorials/mqtt/mqtt-client
+// Related APIs:
+//   mg_millis(), mg_now()
+// Notes:
+//   Initialise *expiration to 0 before first use. On expiry, this function
+//   advances *expiration by period and handles time wrap-around.
+bool mg_timer_expired(uint64_t *expiration, uint64_t period, uint64_t now);
+
 struct mg_timer {
   uint64_t period_ms;          // Timer period in milliseconds
   uint64_t expire;             // Expiration timestamp in milliseconds
@@ -1895,6 +1956,8 @@ struct dirent {
 };
 
 typedef struct mg_lfs_fd DIR;
+
+bool mg_lfs_init(size_t size);
 #endif
 
 
@@ -2032,6 +2095,26 @@ uint64_t mg_timegm(unsigned int year, unsigned int month, unsigned int day,
     MG_U8P(p)[5] = (uint8_t) ((n) >> 16U); \
     MG_U8P(p)[6] = (uint8_t) ((n) >> 8U);  \
     MG_U8P(p)[7] = (uint8_t) (n);          \
+  } while (0)
+
+// Little-endian counterparts, e.g. for USB. Safe for unaligned access
+#define MG_LOAD_LE16(p) \
+  ((uint16_t) (((uint16_t) MG_U8P(p)[1] << 8U) | MG_U8P(p)[0]))
+#define MG_LOAD_LE32(p)                           \
+  ((uint32_t) (((uint32_t) MG_U8P(p)[3] << 24U) | \
+               ((uint32_t) MG_U8P(p)[2] << 16U) | \
+               ((uint32_t) MG_U8P(p)[1] << 8U) | MG_U8P(p)[0]))
+#define MG_STORE_LE16(p, n)               \
+  do {                                    \
+    MG_U8P(p)[0] = (uint8_t) (n);         \
+    MG_U8P(p)[1] = (uint8_t) ((n) >> 8U); \
+  } while (0)
+#define MG_STORE_LE32(p, n)                \
+  do {                                     \
+    MG_U8P(p)[0] = (uint8_t) (n);          \
+    MG_U8P(p)[1] = (uint8_t) ((n) >> 8U);  \
+    MG_U8P(p)[2] = (uint8_t) ((n) >> 16U); \
+    MG_U8P(p)[3] = (uint8_t) ((n) >> 24U); \
   } while (0)
 
 // Network / host byte-order conversion (big-endian <-> native).
@@ -2282,6 +2365,8 @@ enum mg_event {
   MG_EV_MDNS_REQ,   // mDNS request                 struct mg_mdns_req *
   MG_EV_MDNS_RESP,  // mDNS response                struct mg_mdns_resp *
   MG_EV_MODBUS_REQ, // Modbus TCP request            struct mg_modbus_req *
+  MG_EV_SNMP_GET,   // SNMP GET for one variable    struct mg_snmp_message *
+  MG_EV_SNMP_SET,   // SNMP SET for one variable    struct mg_snmp_message *
   MG_EV_USER        // Starting ID for user events
 };
 
@@ -2551,6 +2636,10 @@ struct mg_http_message {
 };
 
 // Options for mg_http_serve_dir() and mg_http_serve_file().
+// SSI templates and includes must be application-controlled. They read
+// directly from the underlying filesystem; configure its permissions.
+// A virtual include directly concatenates root_dir and its argument. End
+// root_dir with a separator to avoid unintended sibling paths.
 struct mg_http_serve_opts {
   const char *root_dir;       // Root directory for serving files, e.g. "/web"
   const char *ssi_pattern;    // Pattern for Server-Side Include files, e.g. "#.shtml". NULL disables SSI
@@ -2638,7 +2727,7 @@ struct mg_connection *mg_http_connect(struct mg_mgr *, const char *url,
 //   uses opts->ssi_pattern when configured. opts->enable_delete enables
 //   DELETE; opts->enable_upload enables POST/PUT, writing the whole body to
 //   a file - see mg_http_serve_upload() to also stream big uploads without
-//   buffering.
+//   buffering. Do see struct mg_http_serve_opts above for more options
 void mg_http_serve_dir(struct mg_connection *, struct mg_http_message *hm,
                        const struct mg_http_serve_opts *);
 
@@ -2706,6 +2795,7 @@ void mg_http_bauth(struct mg_connection *, const char *user, const char *pass);
 
 // Extracts a named parameter from a header value string s.
 // E.g. for s="multipart/form-data; boundary=abc", v="boundary" returns "abc".
+// Escaped characters in quoted values are not unescaped.
 struct mg_str mg_http_get_header_var(struct mg_str s, struct mg_str v);
 
 // Iterates over parts of a multipart/form-data body.
@@ -2832,7 +2922,7 @@ struct mg_tls_opts {
 // ```
 // Full examples:
 //   tutorials/http/http-server, tutorials/http/http-client,
-//   tutorials/mqtt/mqtt-client-aws-iot, tutorials/websocket/websocket-client
+//   tutorials/mqtt/mqtt-client, tutorials/websocket/websocket-client
 // Related APIs:
 //   mg_http_listen(), mg_http_connect(), mg_ws_connect(), mg_mqtt_connect()
 // Notes:
@@ -3408,7 +3498,7 @@ void mg_ws_upgrade(struct mg_connection *, struct mg_http_message *,
 //   mg_ws_connect(), mg_ws_upgrade(), mg_ws_printf(), mg_ws_wrap()
 // Notes:
 //   op is one of WEBSOCKET_OP_*. Client connections are automatically masked
-//   per RFC 6455. On OOM, the return value can be smaller than header + len.
+//   per RFC-6455. On OOM, the return value can be smaller than header + len.
 //   Data is appended to c->send and sent by a later mg_mgr_poll() call.
 size_t mg_ws_send(struct mg_connection *, const void *buf, size_t len, int op);
 
@@ -3424,18 +3514,12 @@ size_t mg_ws_wrap(struct mg_connection *, size_t len, int op);
 size_t mg_ws_printf(struct mg_connection *c, int op, const char *fmt, ...);
 size_t mg_ws_vprintf(struct mg_connection *c, int op, const char *fmt,
                      va_list *);
-// Time / SNTP functions
+// SNTP functions
 
 
 
 
 
-// Return milliseconds since boot (uptime). Never goes backwards.
-// On RTOS targets (FreeRTOS, ThreadX, Zephyr, etc.) uses the RTOS tick count.
-// On STM32/Cube uses HAL_GetTick(). On Arduino uses millis().
-// On Linux/macOS uses CLOCK_MONOTONIC_RAW or CLOCK_MONOTONIC; falls back to
-// CLOCK_REALTIME if neither is available.
-uint64_t mg_millis(void);
 
 // Boot timestamp in ms since Epoch. 0 until the first successful SNTP sync;
 // updated automatically by mg_sntp_connect() on each successful response.
@@ -3444,24 +3528,6 @@ extern uint64_t mg_boot_timestamp_ms;
 // Return milliseconds since Epoch: mg_millis() + mg_boot_timestamp_ms.
 // Until a successful SNTP request completes, this is identical to mg_millis().
 uint64_t mg_now(void);
-
-// Checks whether a periodic deadline has expired.
-//
-// Returns:
-//   True when the timer has fired; false otherwise.
-// Example:
-//   uint64_t timer = 0;
-//   if (mg_timer_expired(&timer, 1000, mg_millis())) {
-//     MG_INFO(("every second"));
-//   }
-// Full examples:
-//   tutorials/mqtt/mqtt-client
-// Related APIs:
-//   mg_millis(), mg_now()
-// Notes:
-//   Initialise *expiration to 0 before first use. On expiry, this function
-//   advances *expiration by period and handles time wrap-around.
-bool mg_timer_expired(uint64_t *expiration, uint64_t period, uint64_t now);
 
 // Connect to an SNTP server and send a time request.
 // `url` defaults to "udp://time.google.com:123" when NULL.
@@ -3606,8 +3672,7 @@ struct mg_mqtt_message {
 //   struct mg_mqtt_opts opts = {.client_id = mg_str("device1")};
 //   mg_mqtt_connect(&mgr, "mqtt://broker:1883", &opts, fn, NULL);
 // Full examples:
-//   tutorials/mqtt/mqtt-client, tutorials/mqtt/mqtt-client-aws-iot,
-//   tutorials/mqtt/ota-over-mqtt
+//   tutorials/mqtt/mqtt-client, tutorials/mqtt/ota-over-mqtt
 // Related APIs:
 //   mg_mqtt_pub(), mg_mqtt_sub(), mg_tls_init(), mg_mgr_poll()
 // Notes:
@@ -3642,8 +3707,7 @@ void mg_mqtt_login(struct mg_connection *c, const struct mg_mqtt_opts *opts);
 //   };
 //   uint16_t id = mg_mqtt_pub(c, &opts);
 // Full examples:
-//   tutorials/mqtt/mqtt-client, tutorials/mqtt/mqtt-client-aws-iot,
-//   tutorials/mqtt/ota-over-mqtt
+//   tutorials/mqtt/mqtt-client, tutorials/mqtt/ota-over-mqtt
 // Related APIs:
 //   mg_mqtt_connect(), mg_mqtt_sub(), mg_mqtt_send_header()
 // Notes:
@@ -3658,8 +3722,7 @@ uint16_t mg_mqtt_pub(struct mg_connection *c, const struct mg_mqtt_opts *opts);
 //   struct mg_mqtt_opts opts = {.topic = mg_str("device/rx"), .qos = 1};
 //   mg_mqtt_sub(c, &opts);
 // Full examples:
-//   tutorials/mqtt/mqtt-client, tutorials/mqtt/mqtt-client-aws-iot,
-//   tutorials/mqtt/ota-over-mqtt
+//   tutorials/mqtt/mqtt-client, tutorials/mqtt/ota-over-mqtt
 // Related APIs:
 //   mg_mqtt_connect(), mg_mqtt_pub(), mg_mqtt_unsub()
 // Notes:
@@ -3720,7 +3783,7 @@ struct mg_dns_message {
   char name[256];       // Host name
 };
 
-// DNS wire-format header (RFC 1035). All fields are in network byte order;
+// DNS wire-format header (RFC-1035). All fields are in network byte order;
 // use mg_ntohs() to read them.
 struct mg_dns_header {
   uint16_t txnid;           // Transaction ID, matched between query and response
@@ -3845,6 +3908,42 @@ struct mg_modbus_req {
 // connection, or NULL on error.
 struct mg_connection *mg_modbus_listen(struct mg_mgr *mgr, const char *url,
                                        mg_event_handler_t fn, void *fn_data);
+
+
+
+
+
+// SNMP value types, equal to their ASN.1 tags
+enum mg_snmp_type {
+  MG_SNMP_NONE = 0,         // No value
+  MG_SNMP_INTEGER = 0x02,   // Signed integer
+  MG_SNMP_STRING = 0x04,    // Octet string
+  MG_SNMP_COUNTER = 0x41,   // Counter32
+  MG_SNMP_GAUGE = 0x42,     // Gauge32
+  MG_SNMP_TIMETICKS = 0x43  // Hundredths of a second
+};
+
+// SNMP request for one variable: ev_data for MG_EV_SNMP_GET and
+// MG_EV_SNMP_SET. See tutorials/udp/snmp
+struct mg_snmp_message {
+  const char *oid;         // Requested OID, e.g. "1.3.6.1.2.1.1.5.0"
+  bool next;               // GET: answer with the first OID after oid
+  enum mg_snmp_type type;  // SET: new value type
+  int64_t num;             // SET: new numeric value
+  struct mg_str str;       // SET: new string value
+};
+
+// Starts an SNMP v1/v2c agent. See tutorials/udp/snmp
+struct mg_connection *mg_snmp_listen(struct mg_mgr *mgr, const char *url,
+                                     mg_event_handler_t fn, void *fn_data);
+
+// Compares dotted OIDs a and b as numbers. Returns <0, 0 or >0
+int mg_snmp_cmp(const char *a, const char *b);
+
+// Answers GET, or confirms SET. Strings use fmt, numbers use num.
+// See tutorials/udp/snmp
+void mg_snmp_reply(struct mg_snmp_message *m, const char *oid,
+                   enum mg_snmp_type type, int64_t num, const char *fmt, ...);
 
 
 
@@ -4038,7 +4137,7 @@ void mg_rpc_list(struct mg_rpc_req *r);
 #define MG_MODBUS_ADDR "tcp://0.0.0.0:8502"
 #else
 #define MG_HTTP_ADDR "http://0.0.0.0:80"
-#define MG_HTTPS_ADDR "http://0.0.0.0:443"
+#define MG_HTTPS_ADDR "https://0.0.0.0:443"
 #define MG_MODBUS_ADDR "tcp://0.0.0.0:502"
 #endif
 #endif
@@ -4119,6 +4218,8 @@ struct mg_dash {
   // - The returned directory must be nonempty and must not contain ',' or '=',
   // because it is used as an mg_http_serve_opts::root_dir mapping target.
   bool (*files_dir)(const struct mg_dash_user *u, char *buf, size_t len);
+  struct mg_str tls_cert;  // HTTPS listener certificate, PEM. Empty: no HTTPS
+  struct mg_str tls_key;   // HTTPS listener private key, PEM
 };
 
 #define MG_DASH_ADD_FIELD_SET(dash_, set_) \
@@ -4198,6 +4299,7 @@ extern void mg_mqtt_poll(struct mg_mgr *);
 #define MG_OTA_RT1180 305           // IMXRT1180
 #define MG_OTA_MCXN 310             // MCXN947
 #define MG_OTA_MCXW71 311           // MCXW71
+#define MG_OTA_MCXE247 312          // MCXE247
 #define MG_OTA_RW612 320            // FRDM-RW612
 #define MG_OTA_FLASH 900            // OTA via internal flash
 #define MG_OTA_ESP32 910            // ESP32 OTA implementation
@@ -4226,6 +4328,13 @@ bool mg_ota_write(const void *buf, size_t len);
 
 // Ends the OTA process and commits the written firmware.
 bool mg_ota_end(void);
+
+// Same as above, for a given flash. OTA backends use these to implement
+// mg_ota_begin(), mg_ota_write() and mg_ota_end()
+struct mg_flash;
+bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash);
+bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash);
+bool mg_ota_flash_end(struct mg_flash *flash);
 
 // Push-based OTA: mg_http_stream_body() callback that flashes the request
 //
@@ -4578,6 +4687,10 @@ static inline bool mg_health_coredump_end(void) {
 #define MG_ENABLE_MDASH 0
 #endif
 
+// Connection to mDash, NULL if there is none. It is set before the WebSocket
+// handshake is done, so check mg_mdash_conn->is_websocket before sending
+extern struct mg_connection *mg_mdash_conn;
+
 void mg_mdash_init(struct mg_mgr *);
 void mg_mdash_poll(struct mg_mgr *);
 void mg_mdash_free(struct mg_mgr *);
@@ -4585,25 +4698,67 @@ void mg_mdash_free(struct mg_mgr *);
 
 
 
-#if (MG_OTA != MG_OTA_NONE && MG_OTA != MG_OTA_CUSTOM) || MG_ENABLE_LFS
+// SPI bus abstraction for SPI-attached chips, e.g. W5500 or SPI flash, see
+// mg_spi_flash_init(). Network drivers get it via the driver_data field.
+// Callbacks get the spi field. txn() with NULL write sends filler bytes, with
+// NULL read discards what it receives
+struct mg_spi {
+  void *spi;              // Opaque SPI bus handle passed to all callbacks
+  void (*begin)(void *);  // Assert chip-select, start of transaction
+  void (*end)(void *);    // Deassert chip-select, end of transaction
+  void (*txn)(void *, uint8_t *write, uint8_t *read, size_t);  // Full duplex
+};
+
+// SPI bus for SPI-attached network chips, defined by the application.
+// Used by the drivers' INIT macros, e.g. MG_TCPIP_DRIVER_W5500_INIT
+extern struct mg_spi mg_spi;
+
+
+
+
 
 struct mg_flash {
   void *start;    // Address at which flash starts
   size_t size;    // Flash size
   size_t secsz;   // Sector size
   size_t align;   // Write alignment
+  bool (*read_fn)(void *, void *, size_t);         // Read function
   bool (*write_fn)(void *, const void *, size_t);  // Write function
   bool (*swap_fn)(void);                           // Swap partitions
+  bool (*init_fn)(struct mg_flash *);  // Optional, fills runtime attributes
 };
 
 extern struct mg_flash *mg_flash;
-bool mg_lfs_init(size_t size);
 
-bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash);
-bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash);
-bool mg_ota_flash_end(struct mg_flash *flash);
+// Reads memory-mapped (XIP) flash. Use as read_fn for such flash
+bool mg_flash_read_xip(void *addr, void *buf, size_t len);
 
-#endif
+// JEDEC SPI NOR flash: W25Q, P25Q, MX25 and similar, up to 16 MB, 3-byte
+// addresses, single-line SPI. MG_SPI_FLASH() wraps these into a struct mg_flash
+bool mg_spi_flash_init(struct mg_spi *spi, size_t *size);
+bool mg_spi_flash_read(struct mg_spi *spi, size_t ofs, void *buf, size_t len);
+bool mg_spi_flash_write(struct mg_spi *spi, size_t ofs, const void *buf,
+                        size_t len);
+
+// Defines struct mg_flash name for a JEDEC SPI NOR chip on the struct mg_spi
+// pointer spi. Start is 0, so addresses are flash offsets. The size comes
+// from the chip on first use, and stays 0 if there is no chip. For example:
+//   static struct mg_spi s_spi = {NULL, my_begin, my_end, my_txn};
+//   MG_SPI_FLASH(my_flash, &s_spi);
+//   #define MG_LFS_FLASH (&my_flash)  // In mongoose_config.h
+#define MG_SPI_FLASH(name, spi)                                    \
+  static bool name##_init(struct mg_flash *f) {                    \
+    if (f->size == 0) mg_spi_flash_init(spi, &f->size);            \
+    return f->size > 0;                                            \
+  }                                                                \
+  static bool name##_read(void *a, void *b, size_t n) {            \
+    return mg_spi_flash_read(spi, (size_t) a, b, n);               \
+  }                                                                \
+  static bool name##_write(void *a, const void *b, size_t n) {     \
+    return mg_spi_flash_write(spi, (size_t) a, b, n);              \
+  }                                                                \
+  struct mg_flash name = {NULL, 0, 4096, 1, name##_read,           \
+                          name##_write, NULL, name##_init}
 
 
 
@@ -4747,6 +4902,7 @@ enum {
   MG_TCPIP_EV_WIFI_CONNECT_ERR,  // Wi-Fi connection failed       driver and chip specific
   MG_TCPIP_EV_DRIVER,            // Driver-defined event          driver specific
   MG_TCPIP_EV_STATE6_CHANGE,     // IPv6 link state changed       uint8_t *(&ifp->state6)
+  MG_TCPIP_EV_PHY_INIT,          // PHY initialised               struct mg_phy *
   MG_TCPIP_EV_USER               // Starting ID for user-defined events
 };
 // clang-format on
@@ -4835,46 +4991,42 @@ void mg_tcpip_free(struct mg_tcpip_if *);
 // the queue is full.
 void mg_tcpip_qwrite(void *buf, size_t len, struct mg_tcpip_if *ifp);
 
+// Delivers an interface event to the protocol and user handlers
+void mg_tcpip_call(struct mg_tcpip_if *ifp, int ev, void *ev_data);
+
 // Sends a broadcast ARP who-has request for ip. mac may be NULL for a plain
 // broadcast, or a non-NULL hint to set the target MAC field in the request.
 void mg_tcpip_arp_request(struct mg_tcpip_if *ifp, uint32_t ip, uint8_t *mac);
 
+extern const uint8_t mcast_addr[6];  // Multicast MAC address programmed by drivers
+
 // Built-in hardware drivers. Assign one to mg_tcpip_if.driver before calling
-// mg_tcpip_init(). Each driver also requires a corresponding driver_data
-// struct; see the matching driver header for details.
-extern struct mg_tcpip_driver mg_tcpip_driver_stm32f;
-extern struct mg_tcpip_driver mg_tcpip_driver_w5500;
-extern struct mg_tcpip_driver mg_tcpip_driver_w5100;
-extern struct mg_tcpip_driver mg_tcpip_driver_tm4c;
-extern struct mg_tcpip_driver mg_tcpip_driver_tms570;
-extern struct mg_tcpip_driver mg_tcpip_driver_stm32h;
-extern struct mg_tcpip_driver mg_tcpip_driver_imxrt;
-extern struct mg_tcpip_driver mg_tcpip_driver_same54;
-extern struct mg_tcpip_driver mg_tcpip_driver_cmsis;
-extern struct mg_tcpip_driver mg_tcpip_driver_ra;
-extern struct mg_tcpip_driver mg_tcpip_driver_xmc;
-extern struct mg_tcpip_driver mg_tcpip_driver_xmc7;
-extern struct mg_tcpip_driver mg_tcpip_driver_pico_w;
-extern struct mg_tcpip_driver mg_tcpip_driver_rw612;
-extern struct mg_tcpip_driver mg_tcpip_driver_cyw;
-extern struct mg_tcpip_driver mg_tcpip_driver_nxp_wifi;
-extern struct mg_tcpip_driver mg_tcpip_driver_st67w6;
-extern struct mg_tcpip_driver mg_tcpip_driver_atcmd;
-extern struct mg_tcpip_driver mg_tcpip_driver_netc;
+// mg_tcpip_init(). See the matching driver header for configuration and
+// initialisation helpers.
 
 
 
 
 
 
-// SPI bus abstraction for SPI-attached network chips (e.g. W5500).
-// Populate and assign to the driver's driver_data field.
-struct mg_tcpip_spi {
-  void *spi;                                                   // Opaque SPI bus handle passed to all callbacks
-  void (*begin)(void *);                                       // Assert chip-select (start of transaction)
-  void (*end)(void *);                                         // Deassert chip-select (end of transaction)
-  void (*txn)(void *, uint8_t *write, uint8_t *read, size_t); // Full-duplex transfer: write and read len bytes simultaneously
-};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // Alignment attributes for DMA-capable Ethernet descriptor buffers.
 // Use these on driver RX/TX descriptor arrays where the hardware requires
@@ -4919,86 +5071,7 @@ struct mg_tcpip_spi {
 #endif
 
 #endif
-// Copyright (c) 2026 Cesanta Software Limited
-// All rights reserved
-//
-// Ethernet over radio, through a mesh. Mongoose sees an Ethernet interface,
-// the mesh splits Ethernet frames into radio frames. Two parts plug in:
-// - struct mg_radio: a radio standard, e.g. mg_radio_802154
-// - struct mg_mesh: how the mesh is built and routed
 
-
-
-
-
-#if MG_ENABLE_TCPIP
-
-// Monotonic time in microseconds.
-uint64_t mg_micros(void);
-
-// A radio standard
-struct mg_radio {
-  const char *name;        // For logs
-  size_t max_frame_size;   // Largest radio frame, bytes
-  uint32_t bitrate;        // Bits per second on air
-  size_t overhead;         // Bytes on air besides the frame: preamble, FCS
-  uint32_t slot_us;        // Random backoff slot duration, us
-  uint32_t cca_us;         // Channel sensing duration, us
-  uint32_t turnaround_us;  // Idle check to transmission start, us
-  uint32_t ifs_us;         // Inter-frame spacing in us: gap between transmits
-  uint8_t backoff_min;     // Initial backoff exponent
-  uint8_t backoff_max;     // Maximum backoff exponent
-  bool csma;               // Use channel sensing and backoff before TX
-  size_t header_len;       // Radio hardware header length
-  // Write the radio header, with 0xffff as the broadcast address.
-  void (*print_hdr)(const struct mg_radio *radio, uint8_t *buf, uint16_t dst,
-                    uint16_t src);
-  // Return the parsed header length, or zero for an invalid header.
-  size_t (*parse_hdr)(const struct mg_radio *radio, const uint8_t *buf,
-                      size_t len, uint16_t *dst, uint16_t *src);
-};
-
-#define MG_802154_HEADER_LEN 9   // MAC header, short addresses
-#define MG_802154_PAN_ID 0xabcd  // Our network's PAN ID
-
-#ifndef MG_802154_CHANNEL
-#define MG_802154_CHANNEL 15
-#endif
-
-extern const struct mg_radio mg_radio_802154;
-
-struct mg_mesh_node {
-  struct mg_tcpip_if *radio;       // Owning radio driver interface
-  struct mg_tcpip_if *lan;         // Bridge LAN interface, NULL for a client
-  const struct mg_mesh *strategy;  // Selected strategy
-  size_t (*tx)(struct mg_tcpip_if *, const void *, size_t);  // Radio frame TX
-  size_t rx_len;           // Complete Ethernet frame in the interface RX buffer
-  uint64_t now;            // Current driver poll time, us
-  uint64_t tx_at;          // Earliest next transmission, us
-  void *data;              // Private state owned by the strategy
-  size_t ram_used;         // Live mesh state bytes
-  size_t ram_peak;         // Peak live mesh state bytes
-  uint64_t next_tick;      // Next deadline in us, or UINT64_MAX
-  uint16_t radio_address;  // Local address supplied by the radio
-  bool joined;             // Client is a member of the mesh
-};
-
-struct mg_mesh {
-  const char *name;
-  bool (*init)(struct mg_mesh_node *node, struct mg_tcpip_if *radio,
-               struct mg_tcpip_if *lan, uint16_t radio_address);
-  void (*tick)(struct mg_mesh_node *node, uint64_t now_microseconds);
-  void (*free)(struct mg_mesh_node *node);
-  size_t (*tx)(struct mg_mesh_node *, const void *, size_t);  // ETH frame TX
-  void (*rx)(struct mg_mesh_node *, void *, size_t);          // Radio frame RX
-  bool single_bridge;            // Require exactly one bridge
-  bool scheduled_tx;             // The mesh schedules transmission turns
-  const struct mg_radio *radio;  // Radio configuration for this strategy
-};
-
-extern const struct mg_mesh mg_mesh_default;
-
-#endif
 
 
 
@@ -5064,6 +5137,18 @@ void mg_bsd_poll(struct mg_mgr *);
 #endif
 #ifndef ENOSPC
 #define ENOSPC 28
+#endif
+#ifndef EOPNOTSUPP
+#define EOPNOTSUPP 95
+#endif
+#ifndef EISCONN
+#define EISCONN 106
+#endif
+#ifndef EDESTADDRREQ
+#define EDESTADDRREQ 121
+#endif
+#ifndef EMSGSIZE
+#define EMSGSIZE 90
 #endif
 #ifndef EPROTONOSUPPORT
 #define EPROTONOSUPPORT 93
@@ -5247,11 +5332,57 @@ struct mg_tcpip_driver_atcmd_data {
   bool unstuffing;              // internal use: unstuffing state
 };
 
+#if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ATCMD) && MG_ENABLE_DRIVER_ATCMD
+
+extern struct mg_tcpip_driver mg_tcpip_driver_atcmd;
+
+// Modem callbacks and AT script, defined by the application.
+// See tutorials/arduino/sim800-mqtt for modem configuration.
+extern struct mg_tcpip_driver_atcmd_data mg_atcmd;
+
+#define MG_TCPIP_DRIVER_ATCMD_INIT(mgr)                          \
+  do {                                                           \
+    static struct mg_tcpip_if mif_;                               \
+    mif_.ip = MG_TCPIP_IP;                                        \
+    mif_.mask = MG_TCPIP_MASK;                                    \
+    mif_.gw = MG_TCPIP_GW;                                        \
+    mif_.driver = &mg_tcpip_driver_atcmd;                          \
+    mif_.driver_data = &mg_atcmd;                                 \
+    mif_.l2type = MG_TCPIP_L2_PPP;                                \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                 \
+    mg_tcpip_init((mgr), &mif_);                                 \
+    MG_INFO(("Driver: atcmd, MAC: %M", mg_print_mac, mif_.mac));    \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_ATCMD_INIT(x)
+#endif
+
+#endif
+
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_CMSIS) && MG_ENABLE_DRIVER_CMSIS
 
 #include "Driver_ETH_MAC.h"  // keep this include
 #include "Driver_ETH_PHY.h"  // keep this include
+
+extern struct mg_tcpip_driver mg_tcpip_driver_cmsis;
+
+#define MG_TCPIP_DRIVER_CMSIS_INIT(mgr)                          \
+  do {                                                           \
+    static struct mg_tcpip_if mif_;                               \
+    mif_.ip = MG_TCPIP_IP;                                        \
+    mif_.mask = MG_TCPIP_MASK;                                    \
+    mif_.gw = MG_TCPIP_GW;                                        \
+    mif_.driver = &mg_tcpip_driver_cmsis;                          \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                 \
+    mg_tcpip_init((mgr), &mif_);                                 \
+    MG_INFO(("Driver: cmsis, MAC: %M", mg_print_mac, mif_.mac));    \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_CMSIS_INIT(x)
+#endif
 
 #endif
 
@@ -5259,6 +5390,8 @@ struct mg_tcpip_driver_atcmd_data {
 #if MG_ENABLE_TCPIP &&                                          \
     ((defined(MG_ENABLE_DRIVER_CYW) && MG_ENABLE_DRIVER_CYW) || \
      (defined(MG_ENABLE_DRIVER_CYW_SDIO) && MG_ENABLE_DRIVER_CYW_SDIO))
+
+
 
 struct mg_tcpip_driver_cyw_firmware {
   const uint8_t *code_addr;
@@ -5276,7 +5409,9 @@ struct mg_tcpip_driver_cyw_data {
   bool hs;  // use chip "high-speed" mode; otherwise SPI CPOL0 CPHA0 (DS 4.2.3 Table 6)
 };
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                              \
+extern struct mg_tcpip_driver mg_tcpip_driver_cyw;
+
+#define MG_TCPIP_DRIVER_CYW_INIT(mgr)                            \
   do {                                                         \
     static struct mg_tcpip_driver_cyw_data driver_data_;       \
     static struct mg_tcpip_if mif_;                            \
@@ -5288,9 +5423,43 @@ struct mg_tcpip_driver_cyw_data {
     mif_.driver_data = &driver_data_;                          \
     mif_.recv_queue.size = 8192;                               \
     mif_.mac[0] = 2; /* MAC read from OTP at driver init */    \
-    mg_tcpip_init(mgr, &mif_);                                 \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: cyw, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_CYW_INIT(x)
+#endif
+
+#endif
+// Copyright (c) 2026 Cesanta Software Limited
+// All rights reserved
+
+
+
+#if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ESP32) && MG_ENABLE_DRIVER_ESP32
+
+// ESP32-C6 IEEE 802.15.4 radio, as an Ethernet interface through the mesh.
+// Needs MG_ARCH_ESP32 and CONFIG_IEEE802154_ENABLED.
+// See tutorials/esp32/minimal-802.15.4
+extern struct mg_tcpip_driver mg_tcpip_driver_esp32;
+
+#define MG_TCPIP_DRIVER_ESP32_INIT(manager)                      \
+  do {                                                           \
+    static struct mg_tcpip_if mif_;                              \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                \
+    mif_.ip = MG_TCPIP_IP;                                       \
+    mif_.mask = MG_TCPIP_MASK;                                   \
+    mif_.gw = MG_TCPIP_GW;                                       \
+    mif_.mgr = (manager);                                        \
+    mif_.driver = &mg_tcpip_driver_esp32;                        \
+    mg_tcpip_init((manager), &mif_);                             \
+    MG_INFO(("Driver: esp32, MAC: %M", mg_print_mac, mif_.mac)); \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_ESP32_INIT(x)
+#endif
 
 #endif
 
@@ -5325,7 +5494,9 @@ struct mg_tcpip_driver_imxrt_data {
 #define MG_DRIVER_MDC_CR 24
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                \
+extern struct mg_tcpip_driver mg_tcpip_driver_imxrt;
+
+#define MG_TCPIP_DRIVER_IMXRT_INIT(mgr)                          \
   do {                                                           \
     static struct mg_tcpip_driver_imxrt_data driver_data_;       \
     static struct mg_tcpip_if mif_;                              \
@@ -5337,9 +5508,13 @@ struct mg_tcpip_driver_imxrt_data {
     mif_.driver = &mg_tcpip_driver_imxrt;                        \
     mif_.driver_data = &driver_data_;                            \
     MG_SET_MAC_ADDRESS(mif_.mac);                                \
-    mg_tcpip_init(mgr, &mif_);                                   \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: imxrt, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_IMXRT_INIT(x)
+#endif
 
 #endif
 // Copyright (c) 2026 Cesanta Software Limited
@@ -5350,25 +5525,17 @@ struct mg_tcpip_driver_imxrt_data {
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_MCXW71) && \
     MG_ENABLE_DRIVER_MCXW71
 
-struct mg_tcpip_driver_mcxw71_data {
-  struct mg_mesh_node *mesh;       // Driver-owned runtime state
-  const struct mg_mesh *strategy;  // NULL selects mg_mesh_default
-};
-
 extern struct mg_tcpip_driver mg_tcpip_driver_mcxw71;
 
-#define MG_TCPIP_DRIVER_MCXW71_INIT(manager)                      \
+#define MG_TCPIP_DRIVER_MCXW71_INIT(mgr)                          \
   do {                                                            \
-    static struct mg_tcpip_driver_mcxw71_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
     mif_.ip = MG_TCPIP_IP;                                        \
     mif_.mask = MG_TCPIP_MASK;                                    \
     mif_.gw = MG_TCPIP_GW;                                        \
-    mif_.mgr = (manager);                                         \
     mif_.driver = &mg_tcpip_driver_mcxw71;                        \
-    mif_.driver_data = &driver_data_;                             \
-    mg_tcpip_init((manager), &mif_);                              \
+    mg_tcpip_init((mgr), &mif_);                                  \
     MG_INFO(("Driver: mcxw71, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
 
@@ -5384,25 +5551,17 @@ extern struct mg_tcpip_driver mg_tcpip_driver_mcxw71;
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_MG24) && MG_ENABLE_DRIVER_MG24
 
-struct mg_tcpip_driver_mg24_data {
-  struct mg_mesh_node *mesh;       // Driver-owned runtime state
-  const struct mg_mesh *strategy;  // NULL selects mg_mesh_default
-};
-
 extern struct mg_tcpip_driver mg_tcpip_driver_mg24;
 
-#define MG_TCPIP_DRIVER_MG24_INIT(manager)                      \
+#define MG_TCPIP_DRIVER_MG24_INIT(mgr)                          \
   do {                                                          \
-    static struct mg_tcpip_driver_mg24_data driver_data_;       \
     static struct mg_tcpip_if mif_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                               \
     mif_.ip = MG_TCPIP_IP;                                      \
     mif_.mask = MG_TCPIP_MASK;                                  \
     mif_.gw = MG_TCPIP_GW;                                      \
-    mif_.mgr = (manager);                                       \
     mif_.driver = &mg_tcpip_driver_mg24;                        \
-    mif_.driver_data = &driver_data_;                           \
-    mg_tcpip_init((manager), &mif_);                            \
+    mg_tcpip_init((mgr), &mif_);                                \
     MG_INFO(("Driver: mg24, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
 
@@ -5439,10 +5598,9 @@ struct mg_tcpip_driver_netc_data {
 #define MG_TCPIP_NETC_LINK 0
 #endif
 
-struct mg_tcpip_driver;
 extern struct mg_tcpip_driver mg_tcpip_driver_netc;
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                              \
+#define MG_TCPIP_DRIVER_NETC_INIT(mgr)                           \
   do {                                                         \
     static struct mg_tcpip_driver_netc_data driver_data_;      \
     static struct mg_tcpip_if mif_;                            \
@@ -5455,9 +5613,13 @@ extern struct mg_tcpip_driver mg_tcpip_driver_netc;
     mif_.driver = &mg_tcpip_driver_netc;                       \
     mif_.driver_data = &driver_data_;                          \
     MG_SET_MAC_ADDRESS(mif_.mac);                              \
-    mg_tcpip_init(mgr, &mif_);                                 \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: netc, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_NETC_INIT(x)
+#endif
 
 #endif
 // Copyright (c) 2026 Cesanta Software Limited
@@ -5467,25 +5629,17 @@ extern struct mg_tcpip_driver mg_tcpip_driver_netc;
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_NRF52) && MG_ENABLE_DRIVER_NRF52
 
-struct mg_tcpip_driver_nrf52_data {
-  struct mg_mesh_node *mesh;       // Driver-owned runtime state
-  const struct mg_mesh *strategy;  // NULL selects mg_mesh_default
-};
-
 extern struct mg_tcpip_driver mg_tcpip_driver_nrf52;
 
-#define MG_TCPIP_DRIVER_NRF52_INIT(manager)                      \
+#define MG_TCPIP_DRIVER_NRF52_INIT(mgr)                          \
   do {                                                           \
-    static struct mg_tcpip_driver_nrf52_data driver_data_;       \
     static struct mg_tcpip_if mif_;                              \
     MG_SET_MAC_ADDRESS(mif_.mac);                                \
     mif_.ip = MG_TCPIP_IP;                                       \
     mif_.mask = MG_TCPIP_MASK;                                   \
     mif_.gw = MG_TCPIP_GW;                                       \
-    mif_.mgr = (manager);                                        \
     mif_.driver = &mg_tcpip_driver_nrf52;                        \
-    mif_.driver_data = &driver_data_;                            \
-    mg_tcpip_init((manager), &mif_);                             \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: nrf52, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
 
@@ -5500,12 +5654,16 @@ extern struct mg_tcpip_driver mg_tcpip_driver_nrf52;
     defined(MG_ENABLE_DRIVER_NXP_WIFI) && MG_ENABLE_DRIVER_NXP_WIFI
 
 
+
+
 struct mg_tcpip_driver_nxp_wifi_data {
   struct mg_wifi_data wifi;
 };
 
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                   \
+extern struct mg_tcpip_driver mg_tcpip_driver_nxp_wifi;
+
+#define MG_TCPIP_DRIVER_NXP_WIFI_INIT(mgr)                       \
   do {                                                              \
     static struct mg_tcpip_driver_nxp_wifi_data driver_data_;       \
     static struct mg_tcpip_if mif_;                                 \
@@ -5517,9 +5675,13 @@ struct mg_tcpip_driver_nxp_wifi_data {
     mif_.driver_data = &driver_data_;                               \
     mif_.recv_queue.size = 8192;                                    \
     mif_.mac[0] = 2; /* MAC read from OTP at driver init */         \
-    mg_tcpip_init(mgr, &mif_);                                      \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: nxp wifi, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_NXP_WIFI_INIT(x)
+#endif
 
 #endif
 
@@ -5535,8 +5697,10 @@ struct mg_phy {
 enum {
   // Set if PHY LEDs are connected to ground
   MG_PHY_LEDS_ACTIVE_HIGH = (1 << 0),
-  // Set when PHY clocks MAC. Otherwise, MAC clocks PHY
-  MG_PHY_CLOCKS_MAC = (1 << 1)
+  // Set on RMII when PHY clocks MAC. Otherwise, MAC clocks PHY
+  MG_PHY_CLOCKS_MAC = (1 << 1),
+  // Set on RGMII. Otherwise, we assume RMII
+  MG_PHY_RGMII = (1 << 2)
 };
 
 enum { MG_PHY_SPEED_10M, MG_PHY_SPEED_100M, MG_PHY_SPEED_1000M };
@@ -5553,11 +5717,15 @@ bool mg_phy_up(struct mg_phy *, uint8_t addr, bool *full_duplex,
 #include "pico/cyw43_arch.h"    // keep this include
 #include "pico/unique_id.h"     // keep this include
 
+
+
 struct mg_tcpip_driver_pico_w_data {
   struct mg_wifi_data wifi;
 };
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_pico_w;
+
+#define MG_TCPIP_DRIVER_PICO_W_INIT(mgr)                         \
   do {                                                            \
     static struct mg_tcpip_driver_pico_w_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -5569,9 +5737,13 @@ struct mg_tcpip_driver_pico_w_data {
     mif_.driver_data = &driver_data_;                             \
     mif_.recv_queue.size = 8192;                                  \
     mif_.mac[0] = 2; /* MAC read from OTP at driver init */       \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: pico-w, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_PICO_W_INIT(x)
+#endif
 
 #endif
 
@@ -5599,7 +5771,9 @@ struct mg_tcpip_driver_ra_data {
 #define MG_TCPIP_PHY_ADDR 0
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                             \
+extern struct mg_tcpip_driver mg_tcpip_driver_ra;
+
+#define MG_TCPIP_DRIVER_RA_INIT(mgr)                             \
   do {                                                        \
     static struct mg_tcpip_driver_ra_data driver_data_;       \
     static struct mg_tcpip_if mif_;                           \
@@ -5612,9 +5786,87 @@ struct mg_tcpip_driver_ra_data {
     mif_.driver = &mg_tcpip_driver_ra;                        \
     mif_.driver_data = &driver_data_;                         \
     MG_SET_MAC_ADDRESS(mif_.mac);                             \
-    mg_tcpip_init(mgr, &mif_);                                \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: ra, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_RA_INIT(x)
+#endif
+
+#endif
+// Copyright (c) 2026 Cesanta Software Limited
+// All rights reserved
+//
+// Ethernet over radio: shared framing, scheduling and bridge forwarding.
+// Hardware drivers pass their functions to mg_radio_init().
+
+
+
+
+
+#define MG_RADIO_802154 1  // IEEE 802.15.4, 250 kbit/s
+#define MG_RADIO_BLE 2     // Bluetooth LE 2 Mbit/s PHY, raw: no BLE link layer
+
+#ifndef MG_RADIO
+#define MG_RADIO MG_RADIO_802154
+#endif
+
+// The radio network: a channel, and an id that keeps other networks out.
+// A bridge and its nodes must use the same values
+#if MG_RADIO == MG_RADIO_BLE
+#ifndef MG_RADIO_CHANNEL
+#define MG_RADIO_CHANNEL 36  // Data channel 0-36. 36: 2478 MHz, clear of Wi-Fi
+#endif
+#ifndef MG_RADIO_NETWORK
+#define MG_RADIO_NETWORK 0x71764129  // Access address
+#endif
+#else
+#ifndef MG_RADIO_CHANNEL
+#define MG_RADIO_CHANNEL 15  // Channel 11-26
+#endif
+#ifndef MG_RADIO_NETWORK
+#define MG_RADIO_NETWORK 0xabcd  // PAN ID
+#endif
+#endif
+
+// A turn's answer must arrive this soon after the turn's last frame ends on
+// air, or the turn ends. A node that would answer later stays silent and keeps
+// its frame for the next turn. Covers the node's poll latency, the radio
+// turnaround and one full fragment's airtime, 4.3 ms on 802.15.4
+#ifndef MG_RADIO_ANSWER_TIMEOUT_US
+#define MG_RADIO_ANSWER_TIMEOUT_US 8000
+#endif
+
+// A radio driver aborts a transmission that has not finished this soon, and
+// reports it done to mg_radio_poll()
+#ifndef MG_RADIO_TX_TIMEOUT_US
+#define MG_RADIO_TX_TIMEOUT_US 60000
+#endif
+
+// Membership timeout. The bridge removes a member that has not answered its
+// turns for this long, counted from the first missed turn. A node leaves the
+// mesh when it has had no turn for this long
+#ifndef MG_RADIO_TIMEOUT_MS
+#define MG_RADIO_TIMEOUT_MS 1000
+#endif
+
+#if MG_ENABLE_TCPIP
+
+bool mg_radio_init(struct mg_tcpip_if *ifp,
+                   bool (*hw_init)(struct mg_tcpip_if *, uint16_t addr),
+                   bool (*hw_poll)(struct mg_tcpip_if *),
+                   size_t (*hw_tx)(struct mg_tcpip_if *, const void *, size_t));
+bool mg_radio_poll(struct mg_tcpip_if *, bool s1);  // Run it. true: joined
+size_t mg_radio_tx(const void *, size_t, struct mg_tcpip_if *);  // Queue
+size_t mg_radio_rx(void *, size_t, struct mg_tcpip_if *);  // Received frame
+
+// Bridge LAN and radio Ethernet frames. Call after both interfaces initialize.
+void mg_radio_bridge(struct mg_tcpip_if *, struct mg_tcpip_if *lan);
+
+// Queue a received radio frame with its arrival time. Call it from the
+// receive interrupt. Frames for other radios are skipped
+void mg_radio_rx_queue(struct mg_tcpip_if *, const void *, size_t);
 
 #endif
 
@@ -5646,8 +5898,9 @@ struct mg_tcpip_driver_rw612_data {
 #define MG_DRIVER_MDC_HOLDTIME 3
 #endif
 
-#ifndef MG_TCPIP_DRIVER_INIT
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_rw612;
+
+#define MG_TCPIP_DRIVER_RW612_INIT(mgr)                          \
   do {                                                            \
     static struct mg_tcpip_driver_rw612_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -5659,9 +5912,12 @@ struct mg_tcpip_driver_rw612_data {
     mif_.driver = &mg_tcpip_driver_rw612;                        \
     mif_.driver_data = &driver_data_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: rw612, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_RW612_INIT(x)
 #endif
 
 #endif
@@ -5673,25 +5929,17 @@ struct mg_tcpip_driver_rw612_data {
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_RW612W) && \
     MG_ENABLE_DRIVER_RW612W
 
-struct mg_tcpip_driver_rw612w_data {
-  struct mg_mesh_node *mesh;       // Driver-owned runtime state
-  const struct mg_mesh *strategy;  // NULL selects mg_mesh_default
-};
-
 extern struct mg_tcpip_driver mg_tcpip_driver_rw612w;
 
-#define MG_TCPIP_DRIVER_RW612W_INIT(manager)                      \
+#define MG_TCPIP_DRIVER_RW612W_INIT(mgr)                          \
   do {                                                            \
-    static struct mg_tcpip_driver_rw612w_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
     mif_.ip = MG_TCPIP_IP;                                        \
     mif_.mask = MG_TCPIP_MASK;                                    \
     mif_.gw = MG_TCPIP_GW;                                        \
-    mif_.mgr = (manager);                                         \
     mif_.driver = &mg_tcpip_driver_rw612w;                        \
-    mif_.driver_data = &driver_data_;                             \
-    mg_tcpip_init((manager), &mif_);                              \
+    mg_tcpip_init((mgr), &mif_);                                  \
     MG_INFO(("Driver: rw612w, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
 
@@ -5718,7 +5966,9 @@ struct mg_tcpip_driver_same54_data {
   uint8_t phy_addr;
 };
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_same54;
+
+#define MG_TCPIP_DRIVER_SAME54_INIT(mgr)                         \
   do {                                                            \
     static struct mg_tcpip_driver_same54_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -5730,9 +5980,13 @@ struct mg_tcpip_driver_same54_data {
     mif_.driver = &mg_tcpip_driver_same54;                        \
     mif_.driver_data = &driver_data_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: same54, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_SAME54_INIT(x)
+#endif
 
 #endif
 
@@ -5779,6 +6033,8 @@ bool mg_sdio_transfer(struct mg_tcpip_sdio *sdio, bool write, unsigned int f,
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ST67W6) && \
     MG_ENABLE_DRIVER_ST67W6
 
+
+
 struct mg_tcpip_driver_st67w6_data {
   struct mg_wifi_data wifi;
   void *spi;
@@ -5786,7 +6042,9 @@ struct mg_tcpip_driver_st67w6_data {
   struct mg_queue send_queue; // decouple tx calls from module polls
 };
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_st67w6;
+
+#define MG_TCPIP_DRIVER_ST67W6_INIT(mgr)                         \
   do {                                                            \
     static struct mg_tcpip_driver_st67w6_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -5798,9 +6056,13 @@ struct mg_tcpip_driver_st67w6_data {
     mif_.driver_data = &driver_data_;                             \
     mif_.recv_queue.size = 8192;                                  \
     mif_.mac[0] = 2; /* MAC read from OTP at driver init */       \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: st67w6, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_ST67W6_INIT(x)
+#endif
 
 #endif
 
@@ -5839,7 +6101,9 @@ struct mg_tcpip_driver_stm32f_data {
 #define MG_ENABLE_ETH_IRQ()
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_stm32f;
+
+#define MG_TCPIP_DRIVER_STM32F_INIT(mgr)                          \
   do {                                                            \
     static struct mg_tcpip_driver_stm32f_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -5852,9 +6116,13 @@ struct mg_tcpip_driver_stm32f_data {
     mif_.driver_data = &driver_data_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
     MG_ENABLE_ETH_IRQ();                                          \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                  \
     MG_INFO(("Driver: stm32f, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_STM32F_INIT(x)
+#endif
 
 #endif
 
@@ -5877,6 +6145,8 @@ struct mg_tcpip_driver_stm32f_data {
 #define MG_ENABLE_DRIVER_STM32N 0
 #endif
 #if MG_ENABLE_DRIVER_STM32H || MG_ENABLE_DRIVER_MCXN || MG_ENABLE_DRIVER_STM32N
+
+
 
 struct mg_tcpip_driver_stm32h_data {
   // MDC clock divider. MDC clock is derived from HCLK, must not exceed 2.5MHz
@@ -5931,7 +6201,9 @@ struct mg_tcpip_driver_stm32h_data {
 #define MG_IPV6_INIT(mif)
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_stm32h;
+
+#define MG_TCPIP_DRIVER_STM32H_INIT(mgr)                         \
   do {                                                            \
     static struct mg_tcpip_driver_stm32h_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -5945,10 +6217,14 @@ struct mg_tcpip_driver_stm32h_data {
     mif_.driver_data = &driver_data_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
     MG_IPV6_INIT(mif_);                                           \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_ENABLE_ETH_IRQ();                                          \
     MG_INFO(("Driver: stm32h, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_STM32H_INIT(x)
+#endif
 
 #endif
 #endif
@@ -5973,7 +6249,9 @@ struct mg_tcpip_driver_tm4c_data {
 #define MG_DRIVER_MDC_CR 1
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                               \
+extern struct mg_tcpip_driver mg_tcpip_driver_tm4c;
+
+#define MG_TCPIP_DRIVER_TM4C_INIT(mgr)                           \
   do {                                                          \
     static struct mg_tcpip_driver_tm4c_data driver_data_;       \
     static struct mg_tcpip_if mif_;                             \
@@ -5984,9 +6262,13 @@ struct mg_tcpip_driver_tm4c_data {
     mif_.driver = &mg_tcpip_driver_tm4c;                        \
     mif_.driver_data = &driver_data_;                           \
     MG_SET_MAC_ADDRESS(mif_.mac);                               \
-    mg_tcpip_init(mgr, &mif_);                                  \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: tm4c, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_TM4C_INIT(x)
+#endif
 
 #endif
 
@@ -6005,7 +6287,9 @@ struct mg_tcpip_driver_tms570_data {
 #define MG_DRIVER_MDC_CR 1
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                               \
+extern struct mg_tcpip_driver mg_tcpip_driver_tms570;
+
+#define MG_TCPIP_DRIVER_TMS570_INIT(mgr)                         \
   do {                                                          \
     static struct mg_tcpip_driver_tms570_data driver_data_;     \
     static struct mg_tcpip_if mif_;                             \
@@ -6017,11 +6301,275 @@ struct mg_tcpip_driver_tms570_data {
     mif_.driver = &mg_tcpip_driver_tms570;                      \
     mif_.driver_data = &driver_data_;                           \
     MG_SET_MAC_ADDRESS(mif_.mac);                               \
-    mg_tcpip_init(mgr, &mif_);                                  \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: tms570, MAC: %M", mg_print_mac, mif_.mac));\
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_TMS570_INIT(x)
 #endif
 
+#endif
+
+
+
+// USB device: a CDC-NCM Ethernet interface, enabled by MG_ENABLE_USB_ETHERNET,
+// and a CDC-ACM serial port for logs, enabled by MG_ENABLE_USB_SERIAL.
+
+#ifndef MG_USB_NTB_SIZE
+#define MG_USB_NTB_SIZE 2048  // Transfer block, each direction, >= 2048
+#endif
+#ifndef MG_USB_TX_SIZE
+#define MG_USB_TX_SIZE 4096  // Ethernet frames waiting to go to the host
+#endif
+#ifndef MG_USB_QUEUE_SIZE
+#define MG_USB_QUEUE_SIZE 4096  // Ethernet frames from the host
+#endif
+#ifndef MG_USB_LOG_SIZE
+#define MG_USB_LOG_SIZE 1024  // Serial log ring
+#endif
+
+// Endpoints, numbered as in the configuration descriptor
+enum mg_usb_ep {
+  MG_USB_EP_CTL,       // control
+  MG_USB_EP_ETH_EV,    // Ethernet link notifications, IN
+  MG_USB_EP_ETH_DATA,  // Ethernet data, IN and OUT
+  MG_USB_EP_SER_EV,    // serial notifications, IN, unused
+  MG_USB_EP_SER_DATA,  // serial data, IN and OUT
+};
+
+// Interfaces: the serial port's control and data first, then Ethernet's. The
+// Ethernet data interface has setting 1: Ethernet open
+#define MG_USB_IF_ETH_DATA (2 * MG_ENABLE_USB_SERIAL + 1)
+
+// Controller events, reported by mg_usb_hw::poll() to its fn. What fn returns
+enum mg_usb_ev {
+  MG_USB_EV_RESET,  // Bus reset or detach. Returns 0
+  MG_USB_EV_SETUP,  // Control request, buf: the SETUP packet, then its OUT
+                    // data. Returns -1: stall, 0: no IN data stage, send
+                    // the status stage, 1: IN data stage started on ep 0
+  MG_USB_EV_IN,     // An IN packet on ep went out. Returns 1: next packet
+                    // sent, 0: transfer done
+  MG_USB_EV_OUT     // An OUT packet arrived on ep, buf and len. Returns 0
+};
+
+// A USB device controller, implemented by its driver. Packets: up to 64 bytes
+struct mg_usb_hw {
+  void (*init)(char serial[17]);  // Start, write the serial number
+  void (*poll)(int (*fn)(enum mg_usb_ev, enum mg_usb_ep, void *buf, size_t));
+  void (*in)(enum mg_usb_ep, const void *buf, size_t len);  // Write IN packet
+};
+
+struct mg_tcpip_if;  // Without MG_ENABLE_TCPIP: serial console only
+
+// Start the controller hw, and attach ifp: NULL for the serial console only.
+// Call again to attach ifp later; the first call's hw stays in use
+bool mg_usb_init(struct mg_tcpip_if *ifp, const struct mg_usb_hw *hw);
+
+// Queue an Ethernet frame for the host. The controller driver's tx
+size_t mg_usb_tx(const void *buf, size_t len, struct mg_tcpip_if *ifp);
+
+// Run the controller. The controller driver's poll; returns true when the
+// host has the Ethernet interface open and s1 is true. Serial only: ifp NULL
+bool mg_usb_poll(struct mg_tcpip_if *ifp, bool s1);
+
+
+// Synopsys DesignWare USB 2.0 OTG controller, "DWC2", as a device, see usb.h:
+// CDC-NCM Ethernet and a CDC-ACM serial log console. Polled, no DMA, full
+// speed. STM32 OTG_FS and OTG_HS (F2, F4, F7, H7, L4+, U5) are DWC2. Set in
+// mongoose_config.h:
+// - MG_USB_DWC2_BASE: the core's address, e.g. USB1_OTG_HS_PERIPH_BASE. The
+//   application enables its clocks, power and pins
+// - MG_USB_DWC2_ULPI 1: an external ULPI PHY, run at full speed. Default: the
+//   core's own full-speed PHY
+// - MG_USB_DWC2_UTMI 1: the core's own high-speed PHY (UTMI), run at full
+//   speed, e.g. STM32U59x/U5Ax OTG_HS. The application powers and clocks it
+// - MG_USB_DWC2_GCCFG: optional, written to the STM32 GCCFG register, e.g.
+//   its PWRDWN bit to power the core's own full-speed PHY
+// On STM32, include the device header in mongoose_config.h: the USB serial
+// number is then the chip's unique ID. Examples:
+// tutorials/stm32/portenta-h7/minimal-usb (ULPI),
+// tutorials/stm32/nucleo-u5a5zj-q/minimal-usb (UTMI)
+
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) && \
+    MG_ENABLE_DRIVER_USB_DWC2 &&                    \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+
+// The controller. Without USB Ethernet, run the serial console from main():
+// mg_usb_init(NULL, &mg_usb_hw_dwc2) once, mg_usb_poll(NULL, false) in
+// the main loop
+extern const struct mg_usb_hw mg_usb_hw_dwc2;
+
+#endif
+
+#if MG_ENABLE_TCPIP && MG_ENABLE_DRIVER_USB_DWC2 && MG_ENABLE_USB_ETHERNET
+
+extern struct mg_tcpip_driver mg_tcpip_driver_usb_dwc2;
+
+// Set MG_TCPIP_IP to give the device a static address and serve DHCP to the
+// USB host. Leave it unset to get an address over DHCP, e.g. from macOS
+// Internet Sharing. The device MAC comes from MG_SET_MAC_ADDRESS, random if
+// it is not set; the host end of the link gets a MAC derived from it
+#define MG_TCPIP_DRIVER_USB_DWC2_INIT(mgr)                          \
+  do {                                                              \
+    static struct mg_tcpip_if mif_;                                 \
+    mif_.ip = MG_TCPIP_IP;                                          \
+    mif_.mask = MG_TCPIP_MASK;                                      \
+    mif_.gw = MG_TCPIP_GW;                                          \
+    mif_.enable_dhcp_server = mif_.ip != 0;                         \
+    mif_.driver = &mg_tcpip_driver_usb_dwc2;                        \
+    mif_.recv_queue.size = MG_USB_QUEUE_SIZE;                       \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                   \
+    mg_tcpip_init(mgr, &mif_);                                      \
+    MG_INFO(("Driver: usb_dwc2, MAC: %M", mg_print_mac, mif_.mac)); \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(mgr) MG_TCPIP_DRIVER_USB_DWC2_INIT(mgr)
+#endif
+
+#endif
+
+
+// nRF52840 USB device controller, see usb.h: CDC-NCM Ethernet and a CDC-ACM
+// serial log console. No TinyUSB, polled. Needs the nRF52840 device headers
+// from nrfx/mdk on the include path. Example: tutorials/nordic/xiao-nrf52840
+
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) && \
+    MG_ENABLE_DRIVER_USB_NRF52 &&                   \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+
+// The controller. Without USB Ethernet, run the serial console from main():
+// mg_usb_init(NULL, &mg_usb_hw_nrf52) once, mg_usb_poll(NULL, false) in
+// the main loop
+extern const struct mg_usb_hw mg_usb_hw_nrf52;
+
+#endif
+
+#if MG_ENABLE_TCPIP && MG_ENABLE_DRIVER_USB_NRF52 && MG_ENABLE_USB_ETHERNET
+
+extern struct mg_tcpip_driver mg_tcpip_driver_usb_nrf52;
+
+// Set MG_TCPIP_IP to give the device a static address and serve DHCP to the
+// USB host. Leave it unset to get an address over DHCP, e.g. from macOS
+// Internet Sharing. The device MAC comes from MG_SET_MAC_ADDRESS, random if
+// it is not set; the host end of the link gets a MAC derived from it
+#define MG_TCPIP_DRIVER_USB_NRF52_INIT(mgr)                          \
+  do {                                                               \
+    static struct mg_tcpip_if mif_;                                  \
+    mif_.ip = MG_TCPIP_IP;                                           \
+    mif_.mask = MG_TCPIP_MASK;                                       \
+    mif_.gw = MG_TCPIP_GW;                                           \
+    mif_.enable_dhcp_server = mif_.ip != 0;                          \
+    mif_.driver = &mg_tcpip_driver_usb_nrf52;                        \
+    mif_.recv_queue.size = MG_USB_QUEUE_SIZE;                        \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                    \
+    mg_tcpip_init(mgr, &mif_);                                       \
+    MG_INFO(("Driver: usb_nrf52, MAC: %M", mg_print_mac, mif_.mac)); \
+  } while (0)
+
+// Like nrf52.h: both nRF52 drivers can be enabled at once, e.g. in a bridge
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(mgr) MG_TCPIP_DRIVER_USB_NRF52_INIT(mgr)
+#endif
+
+#endif
+
+
+// RP2040 / RP2350 native USB controller, see usb.h: CDC-NCM Ethernet and
+// a CDC-ACM serial log console. No TinyUSB, polled. Example: tutorials/rp/usb
+
+#if (MG_ENABLE_TCPIP || !MG_ENABLE_USB_ETHERNET) && MG_ENABLE_DRIVER_USB_RP && \
+    (MG_ENABLE_USB_ETHERNET || MG_ENABLE_USB_SERIAL)
+
+// The controller. Without USB Ethernet, run the serial console from main():
+// mg_usb_init(NULL, &mg_usb_hw_rp) once, mg_usb_poll(NULL, false) in
+// the main loop
+extern const struct mg_usb_hw mg_usb_hw_rp;
+
+#endif
+
+#if MG_ENABLE_TCPIP && MG_ENABLE_DRIVER_USB_RP && MG_ENABLE_USB_ETHERNET
+
+extern struct mg_tcpip_driver mg_tcpip_driver_usb_rp;
+
+// Set MG_TCPIP_IP to give the device a static address and serve DHCP to the
+// USB host. Leave it unset to get an address over DHCP, e.g. from macOS
+// Internet Sharing. The device MAC comes from MG_SET_MAC_ADDRESS, random if
+// it is not set; the host end of the link gets a MAC derived from it
+#define MG_TCPIP_DRIVER_USB_RP_INIT(mgr)                          \
+  do {                                                            \
+    static struct mg_tcpip_if mif_;                               \
+    mif_.ip = MG_TCPIP_IP;                                        \
+    mif_.mask = MG_TCPIP_MASK;                                    \
+    mif_.gw = MG_TCPIP_GW;                                        \
+    mif_.enable_dhcp_server = mif_.ip != 0;                       \
+    mif_.driver = &mg_tcpip_driver_usb_rp;                        \
+    mif_.recv_queue.size = MG_USB_QUEUE_SIZE;                     \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                 \
+    mg_tcpip_init(mgr, &mif_);                                    \
+    MG_INFO(("Driver: usb_rp, MAC: %M", mg_print_mac, mif_.mac)); \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(mgr) MG_TCPIP_DRIVER_USB_RP_INIT(mgr)
+#endif
+
+#endif
+
+
+#if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_W5100) && \
+    MG_ENABLE_DRIVER_W5100
+
+extern struct mg_tcpip_driver mg_tcpip_driver_w5100;
+
+// Initialises W5100 on mgr. The application defines
+// struct mg_spi mg_spi
+#define MG_TCPIP_DRIVER_W5100_INIT(mgr)                          \
+  do {                                                           \
+    static struct mg_tcpip_if mif_;                              \
+    mif_.ip = MG_TCPIP_IP;                                       \
+    mif_.mask = MG_TCPIP_MASK;                                   \
+    mif_.gw = MG_TCPIP_GW;                                       \
+    mif_.driver = &mg_tcpip_driver_w5100;                        \
+    mif_.driver_data = &mg_spi;                                  \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                \
+    mg_tcpip_init((mgr), &mif_);                                 \
+    MG_INFO(("Driver: w5100, MAC: %M", mg_print_mac, mif_.mac)); \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_W5100_INIT(x)
+#endif
+
+#endif
+
+
+#if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_W5500) && \
+    MG_ENABLE_DRIVER_W5500
+
+extern struct mg_tcpip_driver mg_tcpip_driver_w5500;
+
+// Initialises W5500 on mgr. The application defines
+// struct mg_spi mg_spi. Example: tutorials/rp/w5500-evb-pico
+#define MG_TCPIP_DRIVER_W5500_INIT(mgr)                          \
+  do {                                                           \
+    static struct mg_tcpip_if mif_;                              \
+    mif_.ip = MG_TCPIP_IP;                                       \
+    mif_.mask = MG_TCPIP_MASK;                                   \
+    mif_.gw = MG_TCPIP_GW;                                       \
+    mif_.driver = &mg_tcpip_driver_w5500;                        \
+    mif_.driver_data = &mg_spi;                                  \
+    MG_SET_MAC_ADDRESS(mif_.mac);                                \
+    mg_tcpip_init((mgr), &mif_);                                 \
+    MG_INFO(("Driver: w5500, MAC: %M", mg_print_mac, mif_.mac)); \
+  } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_W5500_INIT(x)
+#endif
+
+#endif
 
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_XMC) && MG_ENABLE_DRIVER_XMC
@@ -6052,7 +6600,9 @@ struct mg_tcpip_driver_xmc_data {
 #define MG_DRIVER_MDC_CR 4
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_xmc;
+
+#define MG_TCPIP_DRIVER_XMC_INIT(mgr)                            \
   do {                                                            \
     static struct mg_tcpip_driver_xmc_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -6064,9 +6614,13 @@ struct mg_tcpip_driver_xmc_data {
     mif_.driver = &mg_tcpip_driver_xmc;                        \
     mif_.driver_data = &driver_data_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: xmc, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_XMC_INIT(x)
+#endif
 
 #endif
 
@@ -6086,7 +6640,9 @@ struct mg_tcpip_driver_xmc7_data {
 #define MG_DRIVER_MDC_CR 3
 #endif
 
-#define MG_TCPIP_DRIVER_INIT(mgr)                                 \
+extern struct mg_tcpip_driver mg_tcpip_driver_xmc7;
+
+#define MG_TCPIP_DRIVER_XMC7_INIT(mgr)                           \
   do {                                                            \
     static struct mg_tcpip_driver_xmc7_data driver_data_;       \
     static struct mg_tcpip_if mif_;                               \
@@ -6098,9 +6654,13 @@ struct mg_tcpip_driver_xmc7_data {
     mif_.driver = &mg_tcpip_driver_xmc7;                        \
     mif_.driver_data = &driver_data_;                             \
     MG_SET_MAC_ADDRESS(mif_.mac);                                 \
-    mg_tcpip_init(mgr, &mif_);                                    \
+    mg_tcpip_init((mgr), &mif_);                                 \
     MG_INFO(("Driver: xmc7, MAC: %M", mg_print_mac, mif_.mac)); \
   } while (0)
+
+#ifndef MG_TCPIP_DRIVER_INIT
+#define MG_TCPIP_DRIVER_INIT(x) MG_TCPIP_DRIVER_XMC7_INIT(x)
+#endif
 
 #endif
 

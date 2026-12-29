@@ -1,4 +1,7 @@
 #include "net_builtin.h"
+#include "log.h"
+#include "phy.h"
+#include "util.h"
 
 #if MG_ENABLE_TCPIP && \
   (defined(MG_ENABLE_DRIVER_RA6) && MG_ENABLE_DRIVER_RA6) || \
@@ -161,6 +164,7 @@ static bool mg_tcpip_driver_ra_init(struct mg_tcpip_if *ifp) {
   MG_DEBUG(("PHY addr: %d, smispin: %d", d->phy_addr, s_smispin));
   struct mg_phy phy = {raeth_read_phy, raeth_write_phy};
   mg_phy_init(&phy, d->phy_addr, MG_PHY_CLOCKS_MAC);
+  mg_tcpip_call(ifp, MG_TCPIP_EV_PHY_INIT, &phy);
 
   // Select RMII mode,
   ETHERC->ECMR = MG_BIT(2) | MG_BIT(1);  // 100M, Full-duplex, CRC

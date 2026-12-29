@@ -136,12 +136,13 @@ bool mg_dns_parse(const uint8_t *buf, size_t len, struct mg_dns_message *dm) {
   dm->txnid = mg_ntohs(h->txnid);
   is_response = mg_ntohs(h->flags) & 0x8000;
 
-  for (i = 0; i < mg_ntohs(h->num_questions); i++) {
+  for (i = 0; i < mg_ntohs(h->num_questions); i++) { // advance past queries
     if ((n = mg_dns_parse_rr(buf, len, ofs, true, &rr)) == 0) return false;
     // MG_INFO(("Q %lu %lu %hu/%hu", ofs, n, rr.atype, rr.aclass));
+    dm->addr.is_ip6 = (rr.atype == MG_DNS_RTYPE_AAAA);
     mg_dns_parse_name(buf, len, ofs, dm->name, sizeof(dm->name));
     ofs += n;
-  }
+  } // on unresolved responses, we got the name and query type, at least
 
   if (!is_response) {
     // For queries, there is no need to parse the answers. In this way,
@@ -440,7 +441,7 @@ static void handle_mdns_query(struct mg_connection *c) {
   n = mg_dns_parse_rr(c->recv.buf, c->recv.len, 12, true, &rr);
   MG_VERBOSE(("mDNS request parsed, result=%d", (int) n));
   if (n > 0) {
-    // RFC-6762 Appendix C, RFC2181 11: m(n + 1-63), max 255 + 0x0
+    // RFC-6762 Appendix C, RFC-2181 11: m(n + 1-63), max 255 + 0x0
     uint8_t buf[sizeof(struct mg_dns_header) + 256 + sizeof(mdns_answer) + 4];
     struct mg_dns_header *h = (struct mg_dns_header *) buf;
     uint8_t *p = &buf[sizeof(*h)];
@@ -599,7 +600,7 @@ static void handle_mdns_response(struct mg_connection *c) {
   struct mg_dns_rr rr, rr_[5]; // A, PTR, SRV, TXT, AAAA, in that order
   struct mg_mdns_resp resp;
   size_t n, i, num, answers, roff_[5], roff = 12;  // offset 12 is header size
-  // RFC-6762 Appendix C, RFC2181 11: m(n + 1-63), max 255 + 0x0
+  // RFC-6762 Appendix C, RFC-2181 11: m(n + 1-63), max 255 + 0x0
   char name[256], srvcproto[256], instance[256], host[256];
   uint16_t atype = 0;
   answers = mg_ntohs(rh->num_answers);

@@ -8,6 +8,9 @@
 #include "util.h"
 #include "version.h"
 
+static const char s_text_hdrs[] = "Content-Type: text/plain; charset=utf-8\r\n"
+                                  "X-Content-Type-Options: nosniff\r\n";
+
 static int mg_ncasecmp(const char *s1, const char *s2, size_t len) {
   int diff = 0;
   if (len > 0) do {
@@ -191,8 +194,10 @@ int mg_http_get_request_len(const unsigned char *buf, size_t buf_len) {
   for (i = 0; i < buf_len; i++) {
     if (!isok(buf[i])) return -1;
     if ((i > 0 && buf[i] == '\n' && buf[i - 1] == '\n') ||
-        (i > 3 && buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n'))
+        (i > 3 && buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n')) {
+      if (i >= (size_t) (~0U >> 1)) return -1;
       return (int) i + 1;
+    }
   }
   return 0;
 }
@@ -276,14 +281,15 @@ static bool mg_http_parse_headers(const char *s, const char *end,
 
 int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
   int is_response, req_len = mg_http_get_request_len((unsigned char *) s, len);
-  const char *end = s == NULL ? NULL : s + req_len, *qs;  // Cannot add to NULL
+  const char *end, *qs;
   const struct mg_str *cl;
   size_t n;
   bool version_prefix_valid;
 
   memset(hm, 0, sizeof(*hm));
   if (req_len <= 0) return req_len;
-
+  end = s == NULL ? NULL : s + req_len;  // Cannot add to NULL
+  
   hm->message.buf = hm->head.buf = (char *) s;
   hm->body.buf = (char *) end;
   hm->head.len = (size_t) req_len;
@@ -332,6 +338,7 @@ int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
   if (cl != NULL) {
     if (mg_to_size_t(*cl, &hm->body.len) == false) return -1;
     hm->message.len = (size_t) req_len + hm->body.len;
+    if (hm->message.len < (size_t) req_len) return -1;  // Overflow
   }
 
   // mg_http_parse() is used to parse both HTTP requests and HTTP
@@ -351,7 +358,6 @@ int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
     hm->body.len = 0;
     hm->message.len = (size_t) req_len;
   }
-  if (hm->message.len < (size_t) req_len) return -1;  // Overflow protection
 
   return req_len;
 }
@@ -941,25 +947,28 @@ void mg_http_creds(struct mg_http_message *hm, char *user, size_t userlen,
   }
 }
 
-static struct mg_str stripquotes(struct mg_str s) {
-  return s.len > 1 && s.buf[0] == '"' && s.buf[s.len - 1] == '"'
-             ? mg_str_n(s.buf + 1, s.len - 2)
-             : s;
-}
-
 struct mg_str mg_http_get_header_var(struct mg_str s, struct mg_str v) {
   size_t i;
-  for (i = 0; v.len > 0 && i + v.len + 2 < s.len; i++) {
-    if (s.buf[i + v.len] == '=' && memcmp(&s.buf[i], v.buf, v.len) == 0) {
+  bool quoted = false;
+  for (i = 0; v.len > 0 && i < s.len; i++) {
+    if (quoted && s.buf[i] == '\\' && i + 1 < s.len) {
+      i++;
+    } else if (s.buf[i] == '"') {
+      quoted = !quoted;
+    } else if (!quoted && v.len < s.len - i &&
+               (i == 0 || s.buf[i - 1] == ';' || s.buf[i - 1] == ',' ||
+                s.buf[i - 1] == ' ' || s.buf[i - 1] == '\t') &&
+               s.buf[i + v.len] == '=' &&
+               memcmp(&s.buf[i], v.buf, v.len) == 0) {
       const char *p = &s.buf[i + v.len + 1], *b = p, *x = &s.buf[s.len];
       int q = p < x && *p == '"' ? 1 : 0;
       while (p < x &&
-             (q ? p == b || *p != '"' : *p != ';' && *p != ' ' && *p != ','))
+             (q ? p == b || *p != '"' : *p != ';' && *p != ' ' && *p != ',')) {
+        if (q && *p == '\\' && p + 1 < x) p++;
         p++;
-      // MG_INFO(("[%.*s] [%.*s] [%.*s]", (int) s.len, s.buf, (int) v.len,
-      // v.buf, (int) (p - b), b));
-      return stripquotes(mg_str_n(b,
-        (size_t) (p - b + (q && p < x && *p == '"' ? 1 : 0))));
+      }
+      if (q && p < x) return mg_str_n(b + 1, (size_t) (p - b - 1));
+      return mg_str_n(b, (size_t) (p - b));
     }
   }
   return mg_str_n(NULL, 0);
@@ -985,13 +994,13 @@ long mg_http_upload(struct mg_connection *c, struct mg_http_message *hm,
     mg_http_reply(c, 400, "", "file required");
     res = -1;
   } else if (mg_path_is_sane(mg_str(file)) == false) {
-    mg_http_reply(c, 400, "", "%s: invalid file", file);
+    mg_http_reply(c, 400, s_text_hdrs, "%s: invalid file", file);
     res = -2;
   } else if (offset < 0) {
     mg_http_reply(c, 400, "", "offset required");
     res = -3;
   } else if ((size_t) offset + hm->body.len > max_size) {
-    mg_http_reply(c, 400, "", "%s: over max size of %lu", path,
+    mg_http_reply(c, 400, s_text_hdrs, "%s: over max size of %lu", path,
                   (unsigned long) max_size);
     res = -4;
   } else {
@@ -1001,10 +1010,10 @@ long mg_http_upload(struct mg_connection *c, struct mg_http_message *hm,
     if (offset == 0) fs->rm(path);  // If offset if 0, truncate file
     fs->st(path, &current_size, NULL);
     if (offset > 0 && current_size != (size_t) offset) {
-      mg_http_reply(c, 400, "", "%s: offset mismatch", path);
+      mg_http_reply(c, 400, s_text_hdrs, "%s: offset mismatch", path);
       res = -5;
     } else if ((fd = mg_fs_open(fs, path, MG_FS_WRITE)) == NULL) {
-      mg_http_reply(c, 400, "", "open(%s)", path);
+      mg_http_reply(c, 400, s_text_hdrs, "open(%s)", path);
       res = -6;
     } else {
       res = offset + (long) fs->wr(fd->fd, hm->body.buf, hm->body.len);
@@ -1077,7 +1086,7 @@ void mg_http_stream_body(struct mg_connection *c, struct mg_http_message *hm,
                          void *user_data) {
   struct mg_upload_state *us = (struct mg_upload_state *) c->data;
   int code = 0;
-  size_t head_len = hm->head.len;
+  size_t ofs = (size_t) (hm->body.buf - (char *) c->recv.buf);
 
   // Catch upload requests early, without buffering whole body. Called on the
   // MG_EV_HTTP_HDRS event: we've received all HTTP headers but not necessarily
@@ -1116,7 +1125,7 @@ void mg_http_stream_body(struct mg_connection *c, struct mg_http_message *hm,
         mg_http_get_header(hm, "Expect") != NULL) {
       mg_http_reply(c, 100, NULL, "");  // If curl expects, we continue
     }
-    mg_iobuf_del(&c->recv, 0, head_len);  // Delete HTTP headers
+    mg_iobuf_del(&c->recv, 0, ofs);  // Delete data before the body
     mg_call(c, MG_EV_READ, &c->recv.len);  // Process the body bytes we have
   }
 }
@@ -1149,10 +1158,10 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
     size_t ofs = 0;  // Parsing offset
     // c->pfn_data is the "response generation in progress" marker. While it
     // is set, don't parse the next pipelined request, to keep responses in order
-    while (c->pfn_data == NULL && ofs < c->recv.len) {
+    while (!c->is_websocket && c->pfn_data == NULL && ofs < c->recv.len) {
       const char *buf = (char *) c->recv.buf + ofs;
       int n = mg_http_parse(buf, c->recv.len - ofs, &hm);
-      struct mg_str *te;  // Transfer - encoding header
+      struct mg_str *hcl, *te;  // Content-Length and Transfer-encoding headers
       bool is_chunked = false, is_http_1_0 = false;
       size_t old_len = c->recv.len;
       if (n < 0) {
@@ -1172,8 +1181,11 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
         c->pfn = NULL;
         return;
       }
-      if (ev == MG_EV_CLOSE) {  // If client did not set Content-Length
-        hm.message.len = c->recv.len - ofs;  // and closes now, deliver MSG
+      hcl = mg_http_get_header(&hm, "Content-Length");
+      if (ev == MG_EV_CLOSE && (hcl == NULL || c->is_client)) {
+        // - a server responded to HEAD with optional Content-Length (no body)
+        // - a client sent no Content-Length and closed --> deliver MSG
+        hm.message.len = c->recv.len - ofs;
         hm.body.len = hm.message.len - (size_t) (hm.body.buf - hm.message.buf);
       }
       is_http_1_0 =
@@ -1187,7 +1199,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
           mg_error(c, "Invalid Transfer-Encoding");  // See #2460
           return;
         }
-      } else if (mg_http_get_header(&hm, "Content-length") == NULL) {
+      } else if (hcl == NULL) {
         // #2593: HTTP packets must contain either Transfer-Encoding or
         // Content-length
         bool is_response = mg_ncasecmp(hm.method.buf, "HTTP/", 5) == 0;
@@ -1197,7 +1209,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
           // POST and PUT should include an entity body. Therefore, they should
           // contain a Content-length header (unless the body length is 0, in
           // which case it can be omitted). Other requests can also contain a
-          // body, but their content has no defined semantics (RFC 7231)
+          // body, but their content has no defined semantics (RFC-7231)
           // It is a non-chunked request, so the offset (ofs) is updated after
           // exiting this branch.
           if (hm.body.len != 0) require_content_len = true;

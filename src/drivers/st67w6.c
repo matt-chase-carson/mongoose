@@ -1,8 +1,12 @@
-#include "st67w6.h"
+#include "net_builtin.h"
 #include "net.h"
+#include "printf.h"
+#include "util.h"
 
 #if MG_ENABLE_TCPIP && defined(MG_ENABLE_DRIVER_ST67W6) && \
     MG_ENABLE_DRIVER_ST67W6
+
+bool mg_to_size_t(struct mg_str str, size_t *val);
 
 static struct mg_tcpip_if *s_ifp;
 static uint32_t s_ip, s_mask;
@@ -190,7 +194,7 @@ static void st67w6_poll(bool is_at) {
 // - Do not call any AT functions here, otherwise revise st67w6_at_wait()
 // - The module likes to send ERROR along with other events
 static void st67w6_handle_wifi_evnt(char *p, size_t len) {
-  struct mg_str data[2];
+  struct mg_str data[3];
   MG_VERBOSE(("event: %.*s", (int) len, p));
   if (len > 9 && strncmp(p, "CONNECTED", 9) == 0) {
     s_link = true;
@@ -279,7 +283,8 @@ static void st67w6_handle_scan_result(char *data, size_t len) {
   if (val == 3 || val == 4 || val == 7) bss.security |= MG_WIFI_SECURITY_WPA2;
   if (val == 6 || val == 7) bss.security |= MG_WIFI_SECURITY_WPA3;
   if (val == 5) bss.security |= MG_WIFI_SECURITY_WPA_ENTERPRISE;
-  if (!mg_span(fields[1], &fields[0], &fields[1], ',')) return;
+  if (!mg_span(fields[1], &fields[0], &fields[1], ',') || fields[0].len < 2)
+    return;
   bss.SSID.buf = fields[0].buf + 1, bss.SSID.len = fields[0].len - 2;
   if (!mg_span(fields[1], &fields[0], &fields[1], ',')) return;
   while (fields[0].buf[0] == ' ') ++fields[0].buf, --fields[0].len;
@@ -344,12 +349,11 @@ static bool st67w6_at_cmd(char *cmd, size_t len) {
 }
 
 static bool st67w6_spi_init(void);
-bool mg_to_size_t(struct mg_str str, size_t *val);
 
 static bool st67w6_init(uint8_t *mac) {
   //  struct mg_tcpip_driver_st67w6_data *d = (struct
   //  mg_tcpip_driver_st67w6_data *) s_ifp->driver_data;
-  struct mg_str data[3];
+  struct mg_str data[4];
   size_t val;
   bool is_b = false;
   if (!st67w6_spi_init()) return false;
@@ -439,7 +443,7 @@ static size_t st67w6_spi_poll(uint8_t *write, uint8_t *read) {
   struct mg_tcpip_driver_st67w6_data *d =
       (struct mg_tcpip_driver_st67w6_data *) s_ifp->driver_data;
   struct spi_hdr *th, *rh = (struct spi_hdr *) read;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->spi;
+  struct mg_spi *s = (struct mg_spi *) d->spi;
   size_t padded;
   unsigned int times;
 

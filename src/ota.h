@@ -46,6 +46,7 @@
 #define MG_OTA_RT1180 305           // IMXRT1180
 #define MG_OTA_MCXN 310             // MCXN947
 #define MG_OTA_MCXW71 311           // MCXW71
+#define MG_OTA_MCXE247 312          // MCXE247
 #define MG_OTA_RW612 320            // FRDM-RW612
 #define MG_OTA_FLASH 900            // OTA via internal flash
 #define MG_OTA_ESP32 910            // ESP32 OTA implementation
@@ -74,6 +75,13 @@ bool mg_ota_write(const void *buf, size_t len);
 
 // Ends the OTA process and commits the written firmware.
 bool mg_ota_end(void);
+
+// Same as above, for a given flash. OTA backends use these to implement
+// mg_ota_begin(), mg_ota_write() and mg_ota_end()
+struct mg_flash;
+bool mg_ota_flash_begin(size_t new_firmware_size, struct mg_flash *flash);
+bool mg_ota_flash_write(const void *buf, size_t len, struct mg_flash *flash);
+bool mg_ota_flash_end(struct mg_flash *flash);
 
 // Push-based OTA: mg_http_stream_body() callback that flashes the request
 //

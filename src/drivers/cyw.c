@@ -1,5 +1,8 @@
-#include "cyw.h"
+#include "net_builtin.h"
 #include "net.h"
+#include "printf.h"
+#include "util.h"
+#include <stddef.h>
 
 #if MG_ENABLE_TCPIP &&                                          \
     ((defined(MG_ENABLE_DRIVER_CYW) && MG_ENABLE_DRIVER_CYW) || \
@@ -222,7 +225,7 @@ static size_t mg_cyw_tx(unsigned int ifc, void *data, size_t len) {
   uint16_t txlen = (uint16_t) (len + sizeof(*hdr));
   memset(txdata, 0, sizeof(*hdr));
   memcpy((uint8_t *) txdata + sizeof(*hdr), data, len);
-  // TODO(): hdr->bdc.priority = map IP to TOS if supporting QoS/ToS
+  // TODO(): hdr->bdc.priority = dscp >> 3;  // RFC-9435 5.1.1
   hdr->bdc.flags = 2 << 4;          // BDC version 2
   hdr->bdc.flags2 = (uint8_t) ifc;  // 0 -> STA, 1 -> AP
   // hdr->bdc.data_offset = 0; // actually zeroed above
@@ -875,8 +878,10 @@ static void cyw_update_hash_table(void) {
   // TODO(): read database, rebuild hash table
   uint32_t val = 0;
   val = 1;
+  uint8_t mac[sizeof(mcast_addr)]; // copy from const uint8_t* to uint8_t*
+  memcpy(mac, mcast_addr, sizeof(mac));
   cyw_ioctl_iovar_set2_(0, "mcast_list", (uint8_t *) &val, sizeof(val),
-                        (uint8_t *) mcast_addr, sizeof(mcast_addr));
+                        mac, sizeof(mac));
   mg_delayms(50);
 }
 
@@ -1178,7 +1183,7 @@ static bool cyw_spi_write(unsigned int f, uint32_t addr, void *data,
                           uint16_t len) {
   struct mg_tcpip_driver_cyw_data *d =
       (struct mg_tcpip_driver_cyw_data *) s_ifp->driver_data;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->bus;
+  struct mg_spi *s = (struct mg_spi *) d->bus;
   uint32_t hdr = CYW_SPID_WR | CYW_SPID_INC | CYW_SPID_FUNC(f) |
                  CYW_SPID_ADDR(addr) | CYW_SPID_LEN(len);  // gSPI header
   // TODO(scaprile): check spin in between and timeout values, return false
@@ -1208,7 +1213,7 @@ static void cyw_spi_read(unsigned int f, uint32_t addr, void *data,
                          uint16_t len) {
   struct mg_tcpip_driver_cyw_data *d =
       (struct mg_tcpip_driver_cyw_data *) s_ifp->driver_data;
-  struct mg_tcpip_spi *s = (struct mg_tcpip_spi *) d->bus;
+  struct mg_spi *s = (struct mg_spi *) d->bus;
   uint32_t padding =
       f == CYW_SPID_FUNC_CHIP
           ? 4
